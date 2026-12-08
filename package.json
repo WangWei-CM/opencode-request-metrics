@@ -1,0 +1,37 @@
+{
+  "name": "request-metrics",
+  "version": "1.5.1",
+  "description": "Per-call token costs, performance metrics and shared low-cache protection for OpenCode Desktop.",
+  "license": "MIT",
+  "author": "WangWei-CM",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/WangWei-CM/opencode-request-metrics.git"
+  },
+  "homepage": "https://github.com/WangWei-CM/opencode-request-metrics#readme",
+  "bugs": {
+    "url": "https://github.com/WangWei-CM/opencode-request-metrics/issues"
+  },
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./server.mjs",
+    "./gui-experimental": "./gui-experimental.cjs"
+  },
+  "scripts": {
+    "build": "vite build && node scripts/build.mjs",
+    "check": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.4.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.28.2",
+    "solid-js": "^1.9.0",
+    "typescript": "^5.9.0",
+    "vite": "^7.0.0",
+    "vite-plugin-solid": "^2.11.0"
+  }
+}
