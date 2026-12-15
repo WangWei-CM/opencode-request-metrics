@@ -4,6 +4,7 @@ import type { RequestMetric } from "./metrics"
 import { billingDetail, cost, count, decimal, dollars, percent, performanceColor } from "./metrics"
 import { bindRequests } from "./bindings"
 import { requestBlock, syncToolExpansion } from "./tools"
+import { cacheComparisonDetail } from "./cache-reuse"
 
 /** Full-height statistics in the gutter, with matching space in the measured chat rows. */
 export function Annotations(props: {
@@ -57,6 +58,7 @@ export function Annotations(props: {
         <dt title="普通输入 token，已扣除缓存读取和缓存写入">读取</dt><dd>{count(value().uncached)}</dd>
         <dt title="输出 token">输出</dt><dd>{count(value().output)}</dd>
         <dt title="命中缓存的输入 token">缓存</dt><dd>{count(value().cacheRead)}</dd>
+        <dt title={`缓存丢失为估算 token 数。\n${cacheComparisonDetail(value().cacheComparison)}`}>缓存丢失</dt><dd title={`缓存丢失为估算 token 数。\n${cacheComparisonDetail(value().cacheComparison)}`}>{count(value().cacheComparison?.lostInput)}</dd>
       </dl></div>
     </div>}</Show>
   }

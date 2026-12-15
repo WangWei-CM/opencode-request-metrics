@@ -3,6 +3,7 @@ import test, { type TestContext } from "node:test"
 import type { MountedSession } from "@opencode/plugin/gui"
 import { createRequestFeed } from "../src/request-feed.ts"
 import { cost, type Message } from "../src/metrics.ts"
+import type { CacheComparison } from "../src/cache-reuse.ts"
 
 type Info = { id: string; title: string; time: { updated: number }; parentID?: string; metadata?: Record<string, unknown>; revert?: { messageID: string } }
 const id = (n: number) => `msg_${String(n).padStart(8, "0")}`
@@ -18,12 +19,15 @@ function fixture(t: TestContext) {
   const infos = new Map<string, Info>()
   const histories = new Map<string, Message[]>()
   const stored = new Map<string, string>()
+  const comparisons = new Map<string, CacheComparison>()
   const reads = {
     list: [] as { limit: number; cursor?: string }[], get: [] as string[],
     messages: [] as { sessionID: string; limit: number; type: string; order?: string; cursor?: string }[],
-    channels: [] as { sessionID: string; responseIDs: string[] }[], active: 0, maximum: 0,
+    channels: [] as { sessionID: string; responseIDs: string[] }[],
+    comparisons: [] as { sessionID: string; messageIDs: string[] }[], active: 0, maximum: 0,
   }
   let beforeRead: ((sessionID: string) => Promise<void>) | undefined
+  let beforeComparison: ((sessionID: string) => Promise<void>) | undefined
   const client = {
     session: {
       list: async (input: { limit: number; cursor?: string }, options: { signal: AbortSignal }) => {
@@ -63,6 +67,22 @@ function fixture(t: TestContext) {
       } finally { reads.active-- }
     } },
     rpc: (contract: { id: string }) => {
+      if (contract.id === "request-metrics.cache-reuse") return { get: async (input: { sessionID: string; messageIDs: string[] }, options: { signal: AbortSignal }) => {
+        options.signal.throwIfAborted()
+        assert.deepEqual(Object.keys(input).sort(), ["messageIDs", "sessionID"], "Only selected message IDs cross the comparison RPC")
+        assert.ok(input.messageIDs.length > 0 && input.messageIDs.length <= 500)
+        reads.comparisons.push(structuredClone(input))
+        reads.active++
+        reads.maximum = Math.max(reads.maximum, reads.active)
+        try {
+          await beforeComparison?.(input.sessionID)
+          options.signal.throwIfAborted()
+          return Object.fromEntries(input.messageIDs.flatMap((messageID) => {
+            const comparison = comparisons.get(`${input.sessionID}/${messageID}`)
+            return comparison === undefined ? [] : [[messageID, comparison]]
+          }))
+        } finally { reads.active-- }
+      } }
       assert.equal(contract.id, "request-metrics.channels")
       return { get: async (input: { sessionID: string; responseIDs: string[] }, options: { signal: AbortSignal }) => {
         options.signal.throwIfAborted()
@@ -86,7 +106,9 @@ function fixture(t: TestContext) {
     histories.set(sessionID, history)
     return sessionID
   }
-  return { feed, infos, histories, stored, reads, session, beforeRead: (hook: typeof beforeRead) => { beforeRead = hook } }
+  return { feed, infos, histories, stored, comparisons, reads, session,
+    beforeRead: (hook: typeof beforeRead) => { beforeRead = hook },
+    beforeComparison: (hook: typeof beforeComparison) => { beforeComparison = hook } }
 }
 
 test("first page downloads one 30-message page, not 879 current calls or 100 full contexts", async (t) => {
@@ -102,6 +124,7 @@ test("first page downloads one 30-message page, not 879 current calls or 100 ful
   assert.equal(page.truncated, true)
   assert.deepEqual(f.reads.messages.map((input) => input.sessionID), [current])
   assert.deepEqual(f.reads.list, [{ limit: 20 }])
+  assert.deepEqual(f.reads.comparisons, [{ sessionID: current, messageIDs: page.requests.map((entry) => entry.metric.id) }])
   const next = await f.feed.get({ sessionID: current, cursor: page.next })
   assert.equal(next.requests.length, 30)
   assert.equal(next.requests[0].metric.id, id(1848))
@@ -109,6 +132,7 @@ test("first page downloads one 30-message page, not 879 current calls or 100 ful
   assert.equal(f.reads.messages[1].cursor, id(1849))
   assert.equal("order" in f.reads.messages[1], false)
   assert.equal(f.reads.list.length, 1)
+  assert.deepEqual(f.reads.comparisons[1], { sessionID: current, messageIDs: next.requests.map((entry) => entry.metric.id) })
 })
 
 test("merges native pages globally, includes children, and lazily opens only competitive sessions", async (t) => {
@@ -145,6 +169,8 @@ test("current-only skips global discovery, defaults to 30, clamps at 100, and pa
   assert.equal(f.reads.list.length, 0)
   assert.deepEqual(f.reads.get, [current])
   assert.equal(f.reads.messages.length, 9)
+  assert.deepEqual(f.reads.comparisons.flatMap((input) => input.messageIDs), ids, "Comparison hydration follows returned pages without reading ahead")
+  assert.ok(f.reads.comparisons.every((input) => input.sessionID === current && input.messageIDs.length <= 100))
 })
 
 test("provider and model filters run before the page limit and persist in cursor identity", async (t) => {
@@ -163,21 +189,34 @@ test("provider and model filters run before the page limit and persist in cursor
   await assert.rejects(f.feed.get({ ...input, cursor: "unknown" }), /cursor expired/)
 })
 
-test("cost multipliers belong to each session, including zero; channels hydrate only the returned response IDs", async (t) => {
+test("cost multipliers belong to each session; channels and comparisons hydrate only returned IDs", async (t) => {
   const f = fixture(t)
   const current = f.session("current", [call(1, { native: { responseId: "old" } }), call(3, { native: { responseId: "current-response" } })], {
     metadata: { "request-metrics": { hundredths: 0 } },
   })
   f.session("foreign/session", [call(2, { native: { responseId: "foreign/response" } })], { metadata: { "request-metrics": { hundredths: 25 } } })
   f.stored.set("foreign/session/foreign/response", "007")
+  const comparison: CacheComparison = { status: "estimated", previousMessageID: id(1), previousInput: 100, addedInput: 50, reusedRate: 0.5, lostInput: 50 }
+  f.comparisons.set(`${current}/${id(3)}`, comparison)
+  f.comparisons.set(`foreign/session/${id(2)}`, { status: "first" })
   const page = await f.feed.get({ sessionID: current, limit: 2 })
   assert.deepEqual(page.requests.map(({ hundredths }) => hundredths), [0, 25])
   assert.equal(cost(page.requests[0].metric, page.requests[0].hundredths), 0)
   assert.equal(page.requests[1].sessionTitle, "Title foreign/session")
   assert.equal(page.requests[1].metric.channel, "007")
+  assert.deepEqual(page.requests[0].metric.cacheComparison, comparison)
+  assert.deepEqual(page.requests[1].metric.cacheComparison, { status: "first" })
+  assert.equal(page.requests[0].metric.hitRate, 1 / 3, "Comparison estimates do not replace the raw cache hit rate")
+  assert.equal(page.requests[0].metric.input, 150)
+  assert.equal(page.requests[0].metric.cacheRead, 50)
+  assert.equal(page.requests[0].metric.responseID, "current-response")
   assert.deepEqual(f.reads.channels, [
     { sessionID: current, responseIDs: ["current-response"] },
     { sessionID: "foreign/session", responseIDs: ["foreign/response"] },
+  ])
+  assert.deepEqual(f.reads.comparisons, [
+    { sessionID: current, messageIDs: [id(3)] },
+    { sessionID: "foreign/session", messageIDs: [id(2)] },
   ])
 })
 
@@ -271,19 +310,65 @@ test("five-second cache shares concurrent first pages; caller abort and disposal
   assert.ok(f.reads.maximum <= 8)
 })
 
-test("cache rail includes completed same-provider/model calls from roots and children, including zero cache", async (t) => {
+test("light cache rail hydrates returned comparisons and keeps unknown calls without loading channels", async (t) => {
   const f = fixture(t)
-  const current = f.session("current", [call(10), call(40, { tokens: undefined, time: { created: 40 } })])
-  f.session("child", [call(20, { tokens: { input: 100, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } }),
+  const current = f.session("current", [call(10, { native: { responseId: "current-response" } }), call(40, { tokens: undefined, time: { created: 40 } })])
+  f.session("child", [call(20, { native: { responseId: "child-response" }, tokens: { input: 100, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } }),
     call(30, { error: { message: "failed" } })], { parentID: current })
   f.session("different-provider", [call(50, { model: { id: "model", providerID: "other" } })])
   f.session("different-model", [call(60, { model: { id: "other", providerID: "provider" } })])
+  const comparison: CacheComparison = { status: "estimated", previousInput: 50, reusedRate: 1, addedInput: 100, lostInput: 0 }
+  f.comparisons.set(`${current}/${id(10)}`, comparison)
+  f.comparisons.set(`child/${id(20)}`, { status: "unknown" })
   const result = await f.feed.get({ sessionID: current, providerID: "provider", modelID: "model", cacheOnly: true, light: true, limit: 5, budget: 8 })
   assert.deepEqual(result.requests.map((entry) => [entry.sessionID, entry.metric.created, entry.metric.hitRate]), [
     ["child", 20, 0], [current, 10, 1 / 3],
   ])
+  assert.deepEqual(result.requests.map((entry) => entry.metric.cacheComparison), [{ status: "unknown" }, comparison])
+  assert.deepEqual(f.reads.comparisons, [
+    { sessionID: "child", messageIDs: [id(20)] }, { sessionID: current, messageIDs: [id(10)] },
+  ])
+  assert.ok(f.reads.messages.length <= 8)
   assert.equal(f.reads.messages.every((entry) => entry.limit === 5), true)
   assert.equal(f.reads.channels.length, 0)
+})
+
+test("light cache rail comparison batches follow selected pages rather than message lookahead", async (t) => {
+  const f = fixture(t)
+  const current = f.session("current", Array.from({ length: 65 }, (_, index) => call(index + 1, { native: { responseId: `response-${index}` } })))
+  const input = { sessionID: current, onlyCurrent: true, providerID: "provider", modelID: "model", cacheOnly: true, light: true, limit: 40, budget: 8 }
+  const first = await f.feed.get(input)
+  assert.equal(first.requests.length, 40)
+  assert.equal(f.reads.messages.length, 2)
+  assert.deepEqual(f.reads.comparisons, [{ sessionID: current, messageIDs: first.requests.map((entry) => entry.metric.id) }])
+  assert.ok(first.requests.every((entry) => entry.metric.cacheComparison === undefined), "Missing comparisons remain unknown without discarding raw usage")
+  const next = await f.feed.get({ ...input, cursor: first.next })
+  assert.equal(next.requests.length, 25)
+  assert.equal(next.next, undefined)
+  assert.equal(f.reads.messages.length, 3)
+  assert.deepEqual(f.reads.comparisons[1], { sessionID: current, messageIDs: next.requests.map((entry) => entry.metric.id) })
+  assert.equal(new Set(f.reads.comparisons.flatMap((entry) => entry.messageIDs)).size, 65)
+  assert.equal(f.reads.channels.length, 0)
+})
+
+test("light comparison hydration stays within eight concurrent reads and tolerates unavailable comparisons", async (t) => {
+  const f = fixture(t)
+  const current = f.session("current", [call(100, { native: { responseId: "response" } })])
+  for (let index = 0; index < 11; index++) f.session(`child-${index}`, [call(99 - index, { native: { responseId: `response-${index}` } })], { parentID: current })
+  f.beforeComparison(async () => { await flush() })
+  const input = { sessionID: current, providerID: "provider", modelID: "model", cacheOnly: true, light: true, limit: 20, budget: 8 }
+  const first = await f.feed.get(input)
+  assert.equal(f.reads.messages.length, 8)
+  assert.equal(first.requests.length, 8)
+  assert.equal(f.reads.comparisons.length, 8)
+  assert.equal(f.reads.maximum, 8)
+  assert.equal(f.reads.channels.length, 0)
+  f.beforeComparison(async () => { throw new Error("Cache comparison extension unavailable") })
+  const next = await f.feed.get({ ...input, refresh: true })
+  assert.deepEqual(next.requests.map((entry) => [entry.sessionID, entry.metric.hitRate]), first.requests.map((entry) => [entry.sessionID, entry.metric.hitRate]))
+  assert.ok(next.requests.every((entry) => entry.metric.cacheComparison === undefined))
+  assert.equal(f.reads.channels.length, 0)
+  assert.ok(f.reads.maximum <= 8)
 })
 
 test("a sparse cache rail stops at its read budget rather than downloading model history", async (t) => {
@@ -296,6 +381,7 @@ test("a sparse cache rail stops at its read budget rather than downloading model
   assert.equal(result.requests.length, 0)
   assert.equal(result.truncated, true)
   assert.equal(f.reads.channels.length, 0)
+  assert.equal(f.reads.comparisons.length, 0)
   const normal = await f.feed.get({ sessionID: current, limit: 3 })
   assert.deepEqual(normal.requests.map((entry) => entry.metric.created), [879, 878, 877])
 })
@@ -308,4 +394,9 @@ test("a busy cross-session cache rail retains already-read samples when lookahea
   assert.equal(f.reads.messages.length, 2)
   assert.equal(page.truncated, true)
   assert.deepEqual(page.requests.map((entry) => entry.metric.created), [100, 99, 50, 40])
+  assert.deepEqual(f.reads.comparisons, [
+    { sessionID: current, messageIDs: [id(100), id(50)] },
+    { sessionID: "other-0", messageIDs: [id(99), id(40)] },
+  ])
+  assert.equal(f.reads.channels.length, 0)
 })

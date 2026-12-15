@@ -1,7 +1,9 @@
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import type { Plugin } from "@opencode/plugin"
+import type { CacheSample } from "../src/cache-reuse.ts"
 import { installGuard } from "../src/guard.ts"
+import type { TokenCalibration } from "../src/token-estimator.ts"
 
 const minute = 60_000
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve))
@@ -23,8 +25,9 @@ type Message = {
   finish: string; content: { type: "tool"; name: string }[]
   tokens: { input: number; output: number; reasoning: number; cache: { read: number; write: number } }
 }
-type Event = { type: string; created?: number; data: { sessionID: string; assistantMessageID?: string; reason?: string } }
-type Hook = (event: { sessionID: string; kind: string; model: { providerID: string; id: string } }) => Promise<void>
+type Event = { type: string; created?: number; data: { sessionID: string; assistantMessageID?: string; reason?: string; tokens?: Message["tokens"]; finish?: string; name?: string; started?: number; model?: Message["model"] } }
+type Draft = { system: unknown[]; messages: unknown[]; tools: Record<string, unknown>; options: Record<string, unknown> }
+type Hook = (event: { sessionID: string; kind: string; model: { providerID: string; id: string }; system?: unknown[]; messages?: unknown[]; tools?: unknown; options?: unknown; request?: Request; frame?: string }) => Promise<void>
 type Methods = {
   get: (input: { sessionID: string } & Partial<Ref>) => Promise<Status>
   update: (input: Ref & Partial<Config>) => Promise<Status>
@@ -33,8 +36,16 @@ type Methods = {
 type Shared = {
   models: Map<string, Promise<{ guard: { configure: (patch: Partial<Config>) => unknown }; saving: Promise<unknown> }>>
   sessions: Map<string, unknown>; queues: Map<string, Promise<unknown>>; listeners: Map<symbol, unknown>; epochs?: Map<string, number>
+  calibrations?: Map<string, TokenCalibration | undefined>; calibrationLoaded?: Set<string>
 }
-const shared = (globalThis as typeof globalThis & { [key: symbol]: Shared })[Symbol.for("request-metrics.model-guard.v3")]
+const shared = (globalThis as typeof globalThis & { [key: symbol]: Shared })[Symbol.for("request-metrics.model-guard.v4")]
+const calibrationKey = (ref: Ref, profile: string) => `token-calibration/v1/${encodeURIComponent(JSON.stringify([ref.providerID, ref.modelID, profile]))}`
+
+function logicalContext(draft: Draft) {
+  draft.system = [{ type: "text", text: "Review code in private-workspace. Preserve sensitive-prompt-marker and explain each change." }]
+  draft.messages = [{ role: "user", content: [{ type: "text", text: "检查缓存复用。\nconst total = rows.reduce((sum, row) => sum + row.tokens, 0);\nReturn the result for 12 rows." }] }]
+  draft.tools = { read: { description: "Read a file from private-workspace", input: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } }
+}
 
 function watch(promise: Promise<void>) {
   const result = { promise, settled: false }
@@ -70,15 +81,20 @@ function fixture(t: TestContext) {
     shared.queues.clear()
     shared.listeners.clear()
     shared.epochs?.clear()
+    shared.calibrations?.clear()
+    shared.calibrationLoaded?.clear()
   })
 
   function host(location: string, chosen: Ref = ref) {
     const history = new Map<string, Message[]>()
     const updates: Status[] = []
+    const comparisons: { sessionID: string; messageID: string; comparison: import("../src/cache-reuse.ts").CacheComparison }[] = []
     const events: Event[] = []
     const goalReads: string[] = []
     let next: ((value: IteratorResult<Event>) => void) | undefined
     let hook: Hook | undefined
+    let contextHook: Hook | undefined
+    const transportHooks = new Map<string, Hook>()
     let methods: Methods | undefined
     let hookDisposed = false
     const emit = (event: Event) => {
@@ -94,11 +110,12 @@ function fixture(t: TestContext) {
         goalReads.push(sessionID)
         return goals.get(sessionID) ?? null
       } }
-    }, { register: async (_contract: unknown, registered: Methods) => {
-      methods = registered
+    }, { register: async (contract: { id: string }, registered: Methods) => {
+      if (contract.id === "request-metrics.cache-guard") methods = registered
       return { events: { emit: async (name: string, status: Status) => {
         assert.equal(name, "updated")
-        updates.push(structuredClone(status))
+        if (contract.id === "request-metrics.cache-guard") updates.push(structuredClone(status))
+        else comparisons.push(structuredClone(status) as unknown as typeof comparisons[number])
       } } }
     } })
     const ctx = {
@@ -122,8 +139,10 @@ function fixture(t: TestContext) {
           return [...history.get(sessionID)!]
         },
         hook: async (name: string, callback: Hook) => {
-          assert.equal(name, "model.request")
-          hook = callback
+          assert.ok(["context", "model.request", "http.request", "experimental.ws.send"].includes(name))
+          if (name === "context") contextHook = callback
+          else if (name === "model.request") hook = callback
+          else transportHooks.set(name, callback)
           return { dispose: async () => { hookDisposed = true } }
         },
       },
@@ -146,27 +165,45 @@ function fixture(t: TestContext) {
       history.set(id, [])
       return id
     }
-    const gate = (sessionID: string, kind = "primary") => {
+    const gate = (sessionID: string, kind = "primary", capture: { afterAdmission?: boolean; transport?: "http" | "ws"; skip?: boolean; system?: unknown[]; noTransport?: boolean;
+      request?: Request; frame?: string; laterContext?: (draft: Draft) => void } = {}) => {
       assert.equal(hookDisposed, false)
       assert.ok(hook)
-      const promise = hook({ sessionID, kind, model: { providerID: chosen.providerID, id: chosen.modelID } })
+      const event = { sessionID, kind, model: { providerID: chosen.providerID, id: chosen.modelID } }
+      const captureContext = async () => {
+        const draft = { ...event, system: capture.system ?? [], tools: {}, options: {},
+          messages: history.get(sessionID)!.map((message) => ({ role: "assistant", content: message.id })),
+        }
+        await contextHook?.(draft)
+        capture.laterContext?.(draft)
+      }
+      const promise = (async () => {
+        if (kind === "primary" && !capture.skip && !capture.afterAdmission) await captureContext()
+        await hook!(event)
+        if (kind === "primary" && !capture.skip && capture.afterAdmission) await captureContext()
+        if (kind === "primary" && !capture.noTransport) await transportHooks.get(capture.transport === "ws" ? "experimental.ws.send" : "http.request")?.({
+          ...event, ...(capture.request ? { request: capture.request } : {}), ...(capture.frame === undefined ? {} : { frame: capture.frame }),
+        })
+      })()
       requests.push(promise)
       return promise
     }
-    const append = (sessionID: string, quality: "cold" | "healthy" | "cheap" = "cold", options: { created?: number; launch?: string } = {}) => {
+    const append = (sessionID: string, quality: "cold" | "healthy" | "cheap" = "cold", options: { created?: number; launch?: string; tokens?: Message["tokens"] } = {}) => {
       const message: Message = {
         id: `${prefix}-message-${++messageSequence}`, type: "assistant",
         model: { providerID: chosen.providerID, id: chosen.modelID },
         time: { created: options.created ?? Date.now() + messageSequence }, finish: "tool-calls",
         content: options.launch ? [{ type: "tool", name: options.launch }] : [],
-        tokens: { input: quality === "cheap" ? 1 : 100_000, output: 100, reasoning: 0,
-          cache: { read: quality === "healthy" ? 900_000 : 0, write: 0 } },
+        tokens: options.tokens ?? { input: quality === "cheap" ? 1 : quality === "healthy" ? 10_000 : 100_000, output: 100, reasoning: 0,
+          cache: { read: quality === "healthy" ? 90_000 : quality === "cheap" ? 99_999 : 0, write: 0 } },
       }
+      emit({ type: "session.step.started", created: message.time.created, data: { sessionID, assistantMessageID: message.id, started: message.time.created, model: message.model } })
       history.get(sessionID)!.push(message)
       return message
     }
-    const ended = (sessionID: string, message: Message) => emit({ type: "session.step.ended", data: { sessionID, assistantMessageID: message.id } })
-    const settle = async (sessionID: string, quality: "cold" | "healthy" | "cheap" = "cold", options: { created?: number; launch?: string } = {}) => {
+    const ended = (sessionID: string, message: Message) => emit({ type: "session.step.ended", created: message.time.created + 1,
+      data: { sessionID, assistantMessageID: message.id, tokens: message.tokens, finish: message.finish } })
+    const settle = async (sessionID: string, quality: "cold" | "healthy" | "cheap" = "cold", options: { created?: number; launch?: string; tokens?: Message["tokens"] } = {}) => {
       const message = append(sessionID, quality, options)
       ended(sessionID, message)
       await drain()
@@ -175,7 +212,7 @@ function fixture(t: TestContext) {
     const prime = async (sessionID: string) => { await gate(sessionID); await settle(sessionID) }
     const complete = async (sessionID: string, quality: "cold" | "healthy" | "cheap" = "cold") => { await gate(sessionID); return settle(sessionID, quality) }
     return {
-      ctx, history, updates, goalReads, session, gate, append, ended, settle, prime, complete, emit,
+      ctx, history, updates, comparisons, goalReads, session, gate, append, ended, settle, prime, complete, emit,
       status: (sessionID: string, explicit?: Ref) => methods!.get({ sessionID, ...explicit }),
       thread: (sessionID: string, unrestricted?: boolean) => methods!.thread({ sessionID, ...(unrestricted === undefined ? {} : { unrestricted }) }),
       enable: (patch: Partial<Config> = {}) => methods!.update({ ...chosen, enabled: true, minMinutes: 1, maxMinutes: 5, highDelayStep: false, ...patch }),
@@ -190,6 +227,47 @@ function fixture(t: TestContext) {
 function expectStatus(actual: Status, expected: Partial<Status>) {
   for (const [key, value] of Object.entries(expected)) assert.deepEqual(actual[key as keyof Status], value, key)
 }
+
+test("a compaction cannot hide the low-cache call it removes before settlement", async (t) => {
+  const f = fixture(t), h = f.host("compaction-settlement"), id = h.session("root")
+  await f.install(h); await h.enable(); await h.prime(id)
+  await h.gate(id)
+  const message = h.append(id, "cold")
+  // The host context API exposes only the latest compaction window.
+  h.history.set(id, [])
+  h.ended(id, message)
+  await drain()
+  assert.equal(h.comparisons.at(-1)!.messageID, message.id)
+  assert.equal(h.comparisons.at(-1)!.comparison.status, "estimated")
+  assert.equal(h.comparisons.at(-1)!.comparison.lostInput, 100_000)
+  expectStatus(await h.status(id), { recent: 1, bad: 1 })
+  const observed = h.comparisons.length
+  h.ended(id, message)
+  await drain()
+  assert.equal(h.comparisons.length, observed, "a duplicate event cannot settle the pruned call twice")
+
+  await h.gate(id)
+  await h.settle(id, "healthy", { tokens: { input: 5_000, output: 100, reasoning: 0, cache: { read: 45_000, write: 0 } } })
+  const comparison = h.comparisons.at(-1)!.comparison
+  assert.equal(comparison.status, "input-shrank")
+  assert.equal(comparison.previousMessageID, message.id)
+  assert.equal(comparison.globalInputsUnchanged, true)
+  assert.equal(comparison.reusedRate, undefined)
+  expectStatus(await h.status(id), { recent: 1, bad: 1 })
+})
+
+test("a launch removed by compaction retains its existing guard exemption", async (t) => {
+  const f = fixture(t), h = f.host("compaction-launch"), id = h.session("root")
+  await f.install(h); await h.enable(); await h.prime(id)
+  await h.gate(id)
+  const message = h.append(id, "cold", { launch: "subagent" })
+  h.emit({ type: "session.tool.input.started", data: { sessionID: id, assistantMessageID: message.id, name: "subagent" } })
+  h.history.set(id, [])
+  h.ended(id, message)
+  await drain()
+  assert.equal(h.comparisons.at(-1)!.comparison.status, "estimated")
+  expectStatus(await h.status(id), { recent: 0, bad: 0 })
+})
 
 test("two locations share the model's five-response window and ignore a settlement already in flight at trip", async (t) => {
   const f = fixture(t), a = f.host("a"), b = f.host("b")
@@ -401,7 +479,7 @@ test("RPC range changes persist globally, reject invalid ranges, and disabling r
 test("RPC restores persisted model configuration and resolves both default and session-selected models", async (t) => {
   const f = fixture(t), h = f.host("restore"), id = h.session("root")
   f.stored.set(`model-guard/v2/${encodeURIComponent(JSON.stringify([f.ref.providerID, f.ref.modelID]))}`, {
-    enabled: true, minMinutes: 3, maxMinutes: 7, highDelayStep: true, blocked: false, history: [true, false],
+    enabled: true, minMinutes: 3, maxMinutes: 7, highDelayStep: true, blocked: false, history: [true, false], cachePolicy: 1,
   })
   await f.install(h)
   expectStatus(await h.status(id), { ...f.ref, available: true, enabled: true, minMinutes: 3, maxMinutes: 7, highDelayStep: true, recent: 2, bad: 1 })
@@ -409,6 +487,345 @@ test("RPC restores persisted model configuration and resolves both default and s
   f.info.get(id)!.model = { providerID: selected.providerID, id: selected.modelID }
   expectStatus(await h.status(id), { ...selected, enabled: false, recent: 0 })
   expectStatus(await h.status(id, f.ref), { ...f.ref, enabled: true, minMinutes: 3, maxMinutes: 7, recent: 2 })
+})
+
+test("upgrading from raw hit rates preserves delay settings and drops incompatible failure samples", async (t) => {
+  const f = fixture(t), h = f.host("policy-upgrade"), id = h.session("root")
+  f.stored.set(`model-guard/v2/${encodeURIComponent(JSON.stringify([f.ref.providerID, f.ref.modelID]))}`, {
+    enabled: true, minMinutes: 2, maxMinutes: 7, highDelayStep: true,
+    blocked: true, history: [true, true], strikes: 4, until: Date.now() + 8 * minute,
+  })
+  await f.install(h)
+  expectStatus(await h.status(id), { enabled: true, minMinutes: 2, maxMinutes: 7, highDelayStep: true,
+    blocked: false, strikes: 0, recent: 0, bad: 0 })
+})
+
+for (const transport of ["http", "ws"] as const) test(`${transport} dispatch associates a later context snapshot and persists cache loss without false trips`, async (t) => {
+  const f = fixture(t), h = f.host(`growth-${transport}`), id = h.session("root")
+  await f.install(h); await h.enable(); await h.prime(id)
+  await h.gate(id, "primary", { afterAdmission: true, transport })
+  // A retry is the same logical call, so it must keep one observation.
+  await h.gate(id, "primary", { skip: true, transport })
+  const message = await h.settle(id, "cold", { tokens: {
+    input: 102_000, output: 100, reasoning: 0, cache: { read: 98_000, write: 0 },
+  } })
+  const comparison = h.comparisons.at(-1)!.comparison
+  assert.equal(comparison.status, "estimated")
+  assert.equal(comparison.lostInput, 2_000)
+  assert.equal(comparison.reusedRate, 0.98)
+  assert.equal(comparison.addedInput, 100_000)
+  assert.deepEqual(f.stored.get(`cache-reuse/v1/${encodeURIComponent(id)}/${encodeURIComponent(message.id)}`), comparison)
+  expectStatus(await h.status(id), { recent: 1, bad: 0, blocked: false })
+  await h.gate(id, "primary", { afterAdmission: true, transport })
+  await h.settle(id, "cold", { tokens: {
+    input: 204_000, output: 100, reasoning: 0, cache: { read: 196_000, write: 0 },
+  } })
+  assert.equal(h.comparisons.at(-1)!.comparison.lostInput, 4_000)
+  expectStatus(await h.status(id), { recent: 2, bad: 0, blocked: false })
+})
+
+for (const transport of ["http", "ws", "non-native"] as const) test(`${transport} trains once per settlement despite retries and duplicate ended events`, async (t) => {
+  const f = fixture(t), h = f.host(`calibration-${transport}`), id = h.session("root")
+  await f.install(h); await h.enable()
+  const capture = { afterAdmission: true, transport: transport === "ws" ? "ws" as const : "http" as const,
+    noTransport: transport === "non-native", ...(transport === "ws" ? { frame: '{"type":"response.create"}' } : {}) }
+  await h.gate(id, "primary", { ...capture, laterContext: logicalContext })
+  await h.gate(id, "primary", { ...capture, skip: true })
+  assert.equal([...f.stored.keys()].some((key) => key.startsWith("token-calibration/")), false, "dispatches cannot train before usage arrives")
+  const first = await h.settle(id, "cold", { tokens: {
+    input: 120, output: 900, reasoning: 300, cache: { read: 0, write: 40 },
+  } })
+  const baseline = (f.stored.get(`model-guard-session/v2/${id}`) as { baseline: CacheSample }).baseline
+  const prompt = baseline.prompt!
+  const key = calibrationKey(f.ref, prompt.profile!)
+  const initial = f.stored.get(key) as TokenCalibration
+  assert.equal(h.comparisons.at(-1)!.comparison.status, "first")
+  assert.equal(initial.samples.length, 1, "the exempt first result still trains")
+  assert.equal(initial.samples[0].tokens, 160, "input includes cache writes, excluding output and reasoning")
+  assert.equal(initial.errors.length, 0)
+  assert.equal(prompt.features!.messages.length, 1, "features come from the later context hook")
+  assert.deepEqual(initial.samples[0].features, prompt.features!.global.map((value, index) =>
+    value + prompt.features!.messages.reduce((total, message) => total + message[index], 0)))
+  expectStatus(await h.status(id), { recent: 0, bad: 0 })
+  h.ended(id, first)
+  await drain()
+  assert.deepEqual(f.stored.get(key), initial)
+  assert.equal(h.comparisons.length, 1)
+
+  await h.gate(id, "primary", { ...capture, laterContext: (draft) => {
+    logicalContext(draft)
+    draft.messages.push({ role: "assistant", content: "The total is 144 tokens." })
+  } })
+  await h.update({ enabled: false }); await h.enable()
+  await h.gate(id, "primary", { ...capture, skip: true })
+  assert.deepEqual(f.stored.get(key), initial, "a renewed retry permit cannot train")
+  const second = await h.settle(id, "healthy", { tokens: {
+    input: 70, output: 1_200, reasoning: 400, cache: { read: 150, write: 30 },
+  } })
+  const updated = f.stored.get(key) as TokenCalibration
+  assert.deepEqual(updated.samples.map((sample) => sample.tokens), [160, 250])
+  assert.deepEqual(updated.samples[0], initial.samples[0])
+  assert.equal(updated.errors.length, 1)
+  assert.equal(h.comparisons.at(-1)!.comparison.status, "estimated")
+  assert.equal(h.comparisons.at(-1)!.comparison.lostInput, 10)
+  h.ended(id, second)
+  await drain()
+  await h.gate(id, "primary", { ...capture, skip: true })
+  assert.deepEqual(f.stored.get(key), updated, "duplicate events and request reconciliation cannot train again")
+  assert.equal(h.comparisons.length, 2)
+
+  await h.gate(id, "primary", { ...capture, laterContext: logicalContext })
+  const third = h.append(id, "cold", { tokens: {
+    input: 130, output: 100, reasoning: 20, cache: { read: 40, write: 10 },
+  } })
+  // The next model.request can discover completed usage before its ended event.
+  await h.gate(id, "primary", { ...capture, skip: true })
+  const reconciled = f.stored.get(key) as TokenCalibration
+  assert.deepEqual(reconciled.samples.map((sample) => sample.tokens), [160, 250, 180])
+  assert.equal(reconciled.errors.length, 2)
+  assert.equal(h.comparisons.length, 3)
+  h.ended(id, third)
+  await drain()
+  assert.deepEqual(f.stored.get(key), reconciled, "a late ended event cannot retrain a request-reconciled call")
+  assert.equal(h.comparisons.length, 3)
+})
+
+test("a partial-prefix comparison uses prior calibration before observing its own usage", async (t) => {
+  const f = fixture(t), h = f.host("calibration-order"), id = h.session("root")
+  await f.install(h); await h.enable()
+  await h.gate(id, "primary", { laterContext: (draft) => {
+    logicalContext(draft)
+    draft.messages.push({ role: "assistant", content: "Previous analysis of every row. ".repeat(40) })
+  } })
+  await h.settle(id, "cold", { tokens: { input: 600, output: 80, reasoning: 20, cache: { read: 0, write: 0 } } })
+  const capture = { laterContext: (draft: Draft) => {
+    logicalContext(draft)
+    draft.messages.push({ role: "assistant", content: "Compacted summary: all rows use the same schema." })
+  } }
+  await h.gate(id, "primary", capture)
+  await h.settle(id, "healthy", { tokens: { input: 150, output: 40, reasoning: 0, cache: { read: 100, write: 0 } } })
+  const comparison = h.comparisons.at(-1)!.comparison
+  assert.equal(comparison.status, "input-shrank")
+  assert.equal(comparison.basis, "retained-prefix")
+  assert.equal(comparison.retainedMessages, 1)
+  assert.equal(comparison.estimateReason, "uncalibrated")
+  assert.equal(comparison.estimateSamples, 1, "the current call cannot validate its own comparison")
+  assert.equal(comparison.validationSamples, 0)
+  assert.equal(comparison.reusedRate, undefined)
+  assert.equal(comparison.lostInput, undefined)
+  const baseline = (f.stored.get(`model-guard-session/v2/${id}`) as { baseline: CacheSample }).baseline
+  const calibration = f.stored.get(calibrationKey(f.ref, baseline.prompt!.profile!)) as TokenCalibration
+  assert.deepEqual(calibration.samples.map((sample) => sample.tokens), [600, 250])
+  assert.equal(calibration.errors.length, 1)
+  expectStatus(await h.status(id), { recent: 0, bad: 0, blocked: false })
+  await h.gate(id, "primary", capture)
+  await h.settle(id, "healthy", { tokens: { input: 25, output: 40, reasoning: 0, cache: { read: 225, write: 0 } } })
+  assert.equal(h.comparisons.at(-1)!.comparison.status, "estimated", "the new baseline still supports full-prefix comparisons")
+  expectStatus(await h.status(id), { recent: 1, bad: 0, blocked: false })
+})
+
+test("locations serialize calibration for the same arbitrary provider and model", async (t) => {
+  const f = fixture(t), a = f.host("calibration-a"), b = f.host("calibration-b")
+  const first = a.session("root"), second = b.session("root")
+  await f.install(a); await f.install(b)
+  await Promise.all([a.gate(first, "primary", { laterContext: logicalContext }), b.gate(second, "primary", { laterContext: logicalContext })])
+  const messages = await Promise.all([
+    a.settle(first, "cold", { tokens: { input: 160, output: 30, reasoning: 0, cache: { read: 0, write: 0 } } }),
+    b.settle(second, "healthy", { tokens: { input: 60, output: 50, reasoning: 0, cache: { read: 120, write: 30 } } }),
+  ])
+  const one = (f.stored.get(`model-guard-session/v2/${first}`) as { baseline: CacheSample }).baseline
+  const two = (f.stored.get(`model-guard-session/v2/${second}`) as { baseline: CacheSample }).baseline
+  assert.equal(one.prompt!.profile, two.prompt!.profile)
+  const key = calibrationKey(f.ref, one.prompt!.profile!)
+  const calibration = f.stored.get(key) as TokenCalibration
+  assert.deepEqual(calibration.samples.map((sample) => sample.tokens).sort((x, y) => x - y), [160, 210])
+  assert.equal(calibration.errors.length, 1, "both locations must append to the same calibration")
+  a.ended(first, messages[0]); b.ended(second, messages[1])
+  await drain()
+  assert.deepEqual(f.stored.get(key), calibration)
+})
+
+test("actual HTTP routes, WebSocket frames and logical fallback keep calibration profiles separate", async (t) => {
+  const f = fixture(t), h = f.host("route-profiles")
+  await f.install(h)
+  const profiles: string[] = []
+  const routes = [
+    { request: new Request("https://provider.invalid/v1/responses?key=api-key-marker"), tokens: 160 },
+    { request: new Request("https://provider.invalid/v1/chat/completions?key=api-key-marker"), tokens: 170 },
+    { transport: "ws" as const, frame: '{"type":"response.create","input":"frame-private-marker"}', tokens: 180 },
+    { noTransport: true, tokens: 190 },
+  ]
+  for (const [index, route] of routes.entries()) {
+    const id = h.session(`route-${index}`)
+    await h.gate(id, "primary", { ...route, laterContext: logicalContext })
+    await h.settle(id, "cold", { tokens: { input: route.tokens, output: 30, reasoning: 0, cache: { read: 0, write: 0 } } })
+    const baseline = (f.stored.get(`model-guard-session/v2/${id}`) as { baseline: CacheSample }).baseline
+    profiles.push(baseline.prompt!.profile!)
+    const calibration = f.stored.get(calibrationKey(f.ref, baseline.prompt!.profile!)) as TokenCalibration
+    assert.deepEqual(calibration.samples.map((sample) => sample.tokens), [route.tokens])
+  }
+  assert.equal(new Set(profiles).size, 4, "the same model and logical text cannot combine distinct transport profiles")
+  const id = h.session("responses-with-another-key")
+  await h.gate(id, "primary", { request: new Request("https://provider.invalid/v1/responses?key=another-api-key-marker"), laterContext: logicalContext })
+  await h.settle(id, "cold", { tokens: { input: 200, output: 30, reasoning: 0, cache: { read: 0, write: 0 } } })
+  const baseline = (f.stored.get(`model-guard-session/v2/${id}`) as { baseline: CacheSample }).baseline
+  assert.equal(baseline.prompt!.profile, profiles[0], "query credentials do not split a route profile")
+  assert.deepEqual((f.stored.get(calibrationKey(f.ref, profiles[0])) as TokenCalibration).samples.map((sample) => sample.tokens), [160, 200])
+  assert.doesNotMatch(JSON.stringify([...f.stored]), /provider\.invalid|\/v1\/responses|chat\/completions|api-key-marker|frame-private-marker/)
+})
+
+test("opaque media, provider metadata and body overrides never train calibration", async (t) => {
+  const f = fixture(t), h = f.host("opaque-calibration"), id = h.session("root")
+  await f.install(h)
+  await h.gate(id, "primary", { laterContext: logicalContext })
+  await h.settle(id, "cold", { tokens: { input: 160, output: 30, reasoning: 0, cache: { read: 0, write: 0 } } })
+  const calibrations = () => [...f.stored].filter(([key]) => key.startsWith("token-calibration/"))
+  const initial = structuredClone(calibrations())
+  const opaqueContexts: ((draft: Draft) => void)[] = [
+    (draft) => { draft.messages.push({ role: "user", content: [{ type: "media", mediaType: "image/png", data: "opaque-image-marker" }] }) },
+    (draft) => { draft.messages.push({ role: "assistant", content: "Provider state", providerMetadata: { checkpoint: "opaque-checkpoint-marker" } }) },
+    (draft) => { draft.options.bodyOverride = { input: "opaque-body-marker" } },
+  ]
+  for (const opaque of opaqueContexts) {
+    await h.gate(id, "primary", { laterContext: (draft) => { logicalContext(draft); opaque(draft) } })
+    const message = await h.settle(id, "cold", { tokens: { input: 800, output: 100, reasoning: 0, cache: { read: 100, write: 100 } } })
+    h.ended(id, message)
+    await drain()
+    const prompt = (f.stored.get(`model-guard-session/v2/${id}`) as { baseline: CacheSample }).baseline.prompt!
+    assert.ok(prompt.features!.globalOpaque || prompt.features!.messageOpaque.some(Boolean))
+    assert.deepEqual(calibrations(), initial, "opaque usage must neither update an existing fit nor persist a new one")
+  }
+  await h.gate(id, "primary", { laterContext: logicalContext })
+  await h.settle(id, "cold", { tokens: { input: 170, output: 30, reasoning: 0, cache: { read: 0, write: 0 } } })
+  assert.equal(calibrations().length, 1)
+  assert.deepEqual((calibrations()[0][1] as TokenCalibration).samples.map((sample) => sample.tokens), [160, 170])
+  assert.doesNotMatch(JSON.stringify([...f.stored]), /opaque-image-marker|opaque-checkpoint-marker|opaque-body-marker/)
+})
+
+test("captured baseline features and calibration survive plugin reload without storing prompt content", async (t) => {
+  const f = fixture(t), h = f.host("baseline"), id = h.session("root")
+  const installed = await f.install(h)
+  await h.gate(id, "primary", { laterContext: logicalContext })
+  const first = await h.settle(id, "cold", { tokens: { input: 120, output: 90, reasoning: 30, cache: { read: 0, write: 40 } } })
+  const sessionKey = `model-guard-session/v2/${id}`
+  const saved = f.stored.get(sessionKey) as { cursor: string; rootFirstConsumed: boolean; baseline: CacheSample }
+  const prompt = structuredClone(saved.baseline.prompt!)
+  assert.equal(saved.cursor, first.id)
+  assert.equal(saved.rootFirstConsumed, true)
+  assert.equal(prompt.features!.version, 1)
+  assert.equal(prompt.features!.messages.length, prompt.messages.length)
+  assert.ok(prompt.features!.global.some((value) => value > 0))
+  assert.ok(prompt.features!.messages[0].some((value) => value > 0))
+  const key = calibrationKey(f.ref, prompt.profile!)
+  const initial = structuredClone(f.stored.get(key) as TokenCalibration)
+  await installed.dispose()
+  await drain()
+  f.stored.set(sessionKey, JSON.parse(JSON.stringify(saved)))
+  f.stored.set(key, JSON.parse(JSON.stringify(initial)))
+  shared.sessions.delete(id)
+  shared.calibrations!.clear()
+  shared.calibrationLoaded!.clear()
+  const reloaded = f.host("baseline-reloaded")
+  reloaded.history.set(id, [...h.history.get(id)!])
+  await f.install(reloaded)
+  await reloaded.gate(id, "primary", { laterContext: (draft) => {
+    logicalContext(draft)
+    draft.messages.push({ role: "assistant", content: "The total is 144 tokens." })
+  } })
+  assert.deepEqual((f.stored.get(sessionKey) as { baseline: CacheSample }).baseline.prompt, prompt, "restoring the cursor cannot strip baseline features")
+  await reloaded.settle(id, "healthy", { tokens: { input: 100, output: 50, reasoning: 0, cache: { read: 150, write: 0 } } })
+  assert.equal(reloaded.comparisons.at(-1)!.comparison.status, "estimated")
+  assert.equal(reloaded.comparisons.at(-1)!.comparison.lostInput, 10)
+  assert.equal(reloaded.comparisons.at(-1)!.comparison.previousMessageID, first.id)
+  const calibration = f.stored.get(key) as TokenCalibration
+  assert.deepEqual(calibration.samples[0], initial.samples[0], "the first post-reload observation extends the saved fit")
+  assert.deepEqual(calibration.samples.map((sample) => sample.tokens), [160, 250])
+  assert.equal(calibration.errors.length, 1)
+  const stored = f.stored.get(sessionKey) as { baseline: CacheSample }
+  assert.ok(stored.baseline.prompt!.messages.every((value) => /^[a-f0-9]{64}$/.test(value)))
+  assert.equal(stored.baseline.prompt!.features!.messages.length, 2)
+  assert.doesNotMatch(JSON.stringify([...f.stored]), /sensitive-prompt-marker|private-workspace|检查缓存|role|assistant|content/)
+})
+
+for (const keepProfile of [true, false]) test(`a digest-only baseline ${keepProfile ? "with a profile preserves" : "without a profile reestablishes"} full-prefix comparisons`, async (t) => {
+  const f = fixture(t), h = f.host(`digest-migration-${keepProfile}`), id = h.session("root")
+  const installed = await f.install(h)
+  await h.enable()
+  await h.gate(id, "primary", { laterContext: logicalContext })
+  await h.settle(id, "cold", { tokens: { input: 160, output: 40, reasoning: 0, cache: { read: 0, write: 0 } } })
+  const sessionKey = `model-guard-session/v2/${id}`
+  const saved = structuredClone(f.stored.get(sessionKey)) as { cursor: string; cursorTime: number; rootFirstConsumed: boolean; baseline: CacheSample }
+  delete saved.baseline.prompt!.features
+  if (!keepProfile) delete saved.baseline.prompt!.profile
+  await installed.dispose()
+  await drain()
+  f.stored.set(sessionKey, saved)
+  shared.sessions.delete(id)
+  const reloaded = f.host(`digest-reloaded-${keepProfile}`)
+  reloaded.history.set(id, [...h.history.get(id)!])
+  await f.install(reloaded)
+  await reloaded.gate(id, "primary", { laterContext: logicalContext })
+  assert.deepEqual(f.stored.get(sessionKey), saved, "migration preserves the baseline, cursor and consumed root exemption")
+  await reloaded.settle(id, "healthy", { tokens: { input: 40, output: 40, reasoning: 0, cache: { read: 140, write: 0 } } })
+  const first = reloaded.comparisons.at(-1)!.comparison
+  assert.equal(first.status, keepProfile ? "estimated" : "context-changed")
+  if (keepProfile) assert.equal(first.lostInput, 20)
+  else assert.equal(first.estimateReason, "format-changed")
+  assert.equal(first.previousMessageID, saved.cursor)
+  assert.equal((f.stored.get(sessionKey) as { baseline: CacheSample }).baseline.prompt!.features!.version, 1)
+  await reloaded.gate(id, "primary", { laterContext: logicalContext })
+  await reloaded.settle(id, "healthy", { tokens: { input: 40, output: 40, reasoning: 0, cache: { read: 160, write: 0 } } })
+  const next = reloaded.comparisons.at(-1)!.comparison
+  assert.equal(next.status, "estimated")
+  assert.equal(next.lostInput, 20)
+  assert.equal(next.reusedRate, 160 / 180)
+  expectStatus(await reloaded.status(id), { recent: keepProfile ? 2 : 1, bad: 0, blocked: false })
+})
+
+test("system prompt changes skip classification and establish a fresh comparison baseline", async (t) => {
+  const f = fixture(t), h = f.host("instructions"), id = h.session("root")
+  await f.install(h); await h.enable(); await h.prime(id)
+  for (let index = 0; index < 2; index++) {
+    await h.gate(id, "primary", { system: [{ type: "text", text: "changed instructions" }] })
+    await h.settle(id)
+    assert.equal(h.comparisons.at(-1)!.comparison.status, index ? "estimated" : "context-changed")
+    expectStatus(await h.status(id), { recent: index, bad: index, blocked: false })
+  }
+})
+
+for (const transport of ["http", "ws", "non-native"] as const) test(`${transport} captures changes from later context hooks before comparing inputs`, async (t) => {
+  const f = fixture(t), h = f.host(`late-context-${transport}`), id = h.session("root")
+  await f.install(h); await h.enable(); await h.prime(id)
+  const options = { transport: transport === "ws" ? "ws" as const : "http" as const,
+    noTransport: transport === "non-native", afterAdmission: transport !== "http" }
+  for (let index = 0; index < 2; index++) {
+    await h.gate(id, "primary", { ...options, laterContext: (draft) => { draft.system = [{ type: "text", text: "later plugin instructions" }] } })
+    await h.settle(id)
+    assert.equal(h.comparisons.at(-1)!.comparison.status, index ? "estimated" : "context-changed")
+    expectStatus(await h.status(id), { recent: index, bad: index, blocked: false })
+  }
+  await h.gate(id, "primary", { ...options, laterContext: (draft) => {
+    draft.system = [{ type: "text", text: "later plugin instructions" }]
+    draft.messages[0] = { role: "assistant", content: "rewritten history" }
+    draft.tools = { read: { description: "changed tool", input: { type: "object" } } }
+  } })
+  await h.settle(id)
+  assert.equal(h.comparisons.at(-1)!.comparison.status, "context-changed")
+  expectStatus(await h.status(id), { recent: 1, bad: 1, blocked: false })
+})
+
+test("a retry without new context retains its snapshot when guard settings invalidate the permit", async (t) => {
+  const f = fixture(t), h = f.host("retry-config"), id = h.session("root")
+  await f.install(h); await h.enable(); await h.prime(id)
+  await h.gate(id)
+  await h.update({ enabled: false }); await h.enable()
+  await h.gate(id, "primary", { skip: true })
+  await h.settle(id, "healthy")
+  assert.equal(h.comparisons.at(-1)!.comparison.status, "estimated")
+  expectStatus(await h.status(id), { recent: 0, bad: 0 }) // renewed permit is a warmup
+  await h.complete(id, "healthy")
+  assert.equal(h.comparisons.at(-1)!.comparison.status, "estimated")
+  expectStatus(await h.status(id), { recent: 1, bad: 0 })
 })
 
 test("retry hooks at the same cursor neither duplicate waiters nor consume a second trial permit", async (t) => {
@@ -459,7 +876,7 @@ test("a retry admitted before another session trips must wait for cooldown and r
 
   // This repeats the original cursor and execution. Its earlier permit belongs
   // to the generation before the trip and cannot authorize another dispatch.
-  const retry = watch(a.gate(retryID))
+  const retry = watch(a.gate(retryID, "primary", { skip: true }))
   await drain()
   assert.equal(retry.settled, false, "a stale permit must not bypass cooldown")
   expectStatus(await a.status(retryID), { phase: "cooldown", waiting: 1, trialSamples: 0, trialBad: 0 })
@@ -471,6 +888,7 @@ test("a retry admitted before another session trips must wait for cooldown and r
   assert.equal(retry.settled, true)
   expectStatus(await a.status(retryID), { phase: "trial", leader: retryID, probing: true, waiting: 0 })
   await a.settle(retryID, "cold")
+  assert.equal(a.comparisons.at(-1)!.comparison.status, "estimated")
   expectStatus(await b.status(triggerID), { phase: "trial", leader: retryID, probing: false, trialSamples: 0, trialBad: 0, strikes: 1 })
   await a.complete(retryID, "healthy")
   expectStatus(await a.status(retryID), { trialSamples: 1, trialBad: 0, strikes: 1 })
@@ -489,6 +907,7 @@ test("child runs and resumed runs exempt their first result; event and request r
   const second = h.append(child)
   // No ended event: the next request must reconcile the completed response.
   await h.gate(child)
+  assert.equal(h.comparisons.at(-1)!.comparison.status, "estimated", "request reconciliation must retain the completed call's dispatched snapshot")
   expectStatus(await h.status(child), { recent: 1, bad: 1, blocked: false })
   h.ended(child, second)
   h.emit({ type: "session.execution.succeeded", data: { sessionID: child } })
@@ -500,6 +919,9 @@ test("child runs and resumed runs exempt their first result; event and request r
   expectStatus(await h.status(child), { recent: 1, bad: 1, blocked: false })
   await h.gate(child)
   await h.settle(child)
+  expectStatus(await h.status(child), { recent: 1, bad: 1, blocked: false })
+  assert.equal(h.comparisons.at(-1)!.comparison.status, "unknown", "an unobserved resumed request cannot supply the next baseline")
+  await h.complete(child)
   expectStatus(await h.status(child), { recent: 2, bad: 2, blocked: true, phase: "cooldown" })
   const waiting = watch(h.gate(child))
   await drain()
@@ -512,6 +934,9 @@ test("a child's first live ended event baselines old history and exempts exactly
   await f.install(h); await h.enable()
   await h.settle(child)
   expectStatus(await h.status(child), { recent: 0, bad: 0 })
+  await h.complete(child)
+  expectStatus(await h.status(child), { recent: 0, bad: 0, blocked: false })
+  assert.equal(h.comparisons.at(-1)!.comparison.status, "unknown")
   await h.complete(child)
   expectStatus(await h.status(child), { recent: 1, bad: 1, blocked: false })
   await h.complete(child)
@@ -591,6 +1016,12 @@ test("empty replacement context and a session reload do not renew a root's first
   await f.install(reloaded)
   t.mock.timers.tick(1_000)
   await reloaded.gate(root)
+  reloaded.append(root)
+  // The saved baseline identifies the context replacement without renewing
+  // the root exemption; only the following observed comparison can count.
+  await reloaded.gate(root)
+  expectStatus(await reloaded.status(root), { recent: 1, bad: 1, blocked: false })
+  assert.equal(reloaded.comparisons.at(-1)!.comparison.status, "context-changed")
   reloaded.append(root)
   // Exercise request-context reconciliation rather than an ended event.
   const waiting = watch(reloaded.gate(root))

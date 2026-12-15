@@ -1,7 +1,8 @@
 import type { MountedSession } from "@opencode/plugin/gui"
-import { Channels } from "./rpc.ts"
+import { CacheReuse, Channels } from "./rpc.ts"
 import { defaultMultiplier, requests, type RequestMetric } from "./metrics.ts"
 import { storedSettings } from "./settings.ts"
+import type { CacheComparison } from "./cache-reuse.ts"
 
 type Client = MountedSession["server"]["client"]
 type Info = Awaited<ReturnType<Client["session"]["get"]>>
@@ -188,12 +189,19 @@ export function createRequestFeed(session: MountedSession) {
       requestOptions?.signal?.throwIfAborted()
       const selected = snapshot.entries.slice(position, end)
       const channels = new Map<string, Record<string, string>>()
-      await Promise.all((input.light ? [] : [...new Set(selected.map((entry) => entry.sessionID))]).map((sessionID) => limited(async () => {
-        const responseIDs = selected.filter((entry) => entry.sessionID === sessionID && entry.metric.responseID).map((entry) => entry.metric.responseID!)
-        if (!responseIDs.length) return
+      const comparisons = new Map<string, Record<string, CacheComparison>>()
+      await Promise.all([...new Set(selected.map((entry) => entry.sessionID))].map((sessionID) => limited(async () => {
+        const entries = selected.filter((entry) => entry.sessionID === sessionID)
+        const responseIDs = entries.flatMap((entry) => entry.metric.responseID ? [entry.metric.responseID] : [])
         // No `requests`: Channels.get reads persisted channel keys without provider-log lookups.
-        const saved = await session.server.client.rpc(Channels).get({ sessionID, responseIDs }, { ...options(), location: session.location }).catch(() => ({}))
-        channels.set(sessionID, saved as Record<string, string>)
+        if (!input.light && responseIDs.length) {
+          const saved = await session.server.client.rpc(Channels).get({ sessionID, responseIDs }, { ...options(), location: session.location }).catch(() => ({}))
+          channels.set(sessionID, saved as Record<string, string>)
+        }
+        // The light rail still needs comparisons for its colors, only for the returned IDs.
+        const saved = await session.server.client.rpc(CacheReuse).get({ sessionID, messageIDs: entries.map((entry) => entry.metric.id) },
+          { ...options(), location: session.location }).catch(() => ({}))
+        comparisons.set(sessionID, saved as Record<string, CacheComparison>)
       })))
       controller.signal.throwIfAborted()
       requestOptions?.signal?.throwIfAborted()
@@ -208,8 +216,10 @@ export function createRequestFeed(session: MountedSession) {
         }
       }
       const result = selected.map((entry) => {
-        const channel = entry.metric.responseID ? channels.get(entry.sessionID)?.[entry.metric.responseID] : undefined
-        return typeof channel === "string" ? { ...entry, metric: { ...entry.metric, channel } } : entry
+        const channel = entry.metric.channel ?? (entry.metric.responseID ? channels.get(entry.sessionID)?.[entry.metric.responseID] : undefined)
+        const cacheComparison = entry.metric.cacheComparison ?? comparisons.get(entry.sessionID)?.[entry.metric.id]
+        return channel !== undefined || cacheComparison !== undefined
+          ? { ...entry, metric: { ...entry.metric, channel, cacheComparison } } : entry
       })
       return { requests: result, truncated: snapshot.truncated || more, ...(next ? { next } : {}) }
     },

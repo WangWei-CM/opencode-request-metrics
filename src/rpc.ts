@@ -64,3 +64,31 @@ export const Channels = Rpc.define({
     updated: { schema: { type: "object", properties: { sessionID: { type: "string" }, responseID: { type: "string" }, channel: { type: "string" } }, required: ["sessionID", "responseID", "channel"], additionalProperties: false } },
   },
 })
+
+const cacheComparison = {
+  type: "object", properties: {
+    status: { type: "string", enum: ["estimated", "first", "model-changed", "context-changed", "input-shrank", "unknown"] },
+    previousMessageID: { type: "string" }, previousInput: { type: "number", minimum: 0 },
+    addedInput: { type: "number" }, reusedRate: { type: "number", minimum: 0, maximum: 1 }, lostInput: { type: "number", minimum: 0 },
+    globalInputsUnchanged: { type: "boolean" }, retainedMessages: { type: "integer", minimum: 0 },
+    basis: { type: "string", enum: ["retained-prefix"] },
+    retainedInput: { type: "number", minimum: 0 }, retainedLower: { type: "number", minimum: 0 }, retainedUpper: { type: "number", minimum: 0 },
+    reuseLower: { type: "number", minimum: 0, maximum: 1 }, reuseUpper: { type: "number", minimum: 0, maximum: 1 },
+    estimateSamples: { type: "integer", minimum: 0 }, validationSamples: { type: "integer", minimum: 0 }, estimateError: { type: "number", minimum: 0 },
+    estimateReason: { type: "string", enum: ["features-missing", "uncalibrated", "uncertain", "opaque", "no-prefix", "format-changed"] },
+  }, required: ["status"], additionalProperties: false,
+} as const
+
+export const CacheReuse = Rpc.define({
+  id: "request-metrics.cache-reuse",
+  methods: { get: {
+    input: { type: "object", properties: {
+      sessionID: { type: "string" }, messageIDs: { type: "array", items: { type: "string" }, maxItems: 500 },
+    }, required: ["sessionID", "messageIDs"], additionalProperties: false },
+    output: { type: "object", additionalProperties: cacheComparison },
+  } },
+  events: { updated: { schema: {
+    type: "object", properties: { sessionID: { type: "string" }, messageID: { type: "string" }, comparison: cacheComparison },
+    required: ["sessionID", "messageID", "comparison"], additionalProperties: false,
+  } } },
+})

@@ -1,14 +1,15 @@
-import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, untrack } from "solid-js"
 import { Portal } from "solid-js/web"
 import { Schema } from "effect"
 import { Command, MenuItem, Panel, Plugin, Slot, Store, Style, type MountedSession } from "@opencode/plugin/gui"
 import { billingDetail, cost, count, decimal, defaultMultiplier, dollars, percent, performanceColor, requests, stepMultiplier, type RequestMetric } from "./metrics"
 import { Annotations } from "./annotations"
-import { CacheGuard, Channels, Preferences } from "./rpc"
+import { CacheGuard, CacheReuse, Channels, Preferences } from "./rpc"
 import { createRequestFeed } from "./request-feed"
 import { CacheRail } from "./cache-rail"
 import { storedSettings, type SessionSettings } from "./settings"
 import type { LogRequest } from "./provider-log"
+import { cacheComparisonDetail, type CacheComparison } from "./cache-reuse"
 
 const thresholds = "绿 → 黄 → 红：首字 10 / 20 秒；用时 30 / 50 秒；速度 30 / 15 t/s；缓存命中 90 / 80%。数值在阈值之间连续变色。"
 type FeedEntry = { sessionID: string; sessionTitle: string; hundredths: number; metric: RequestMetric }
@@ -55,8 +56,49 @@ export default Plugin.define({
         .catch(() => { setSaveErrors((old) => ({ ...old, [key]: true })); migrated.delete(key) })
     }
 
+    function useComparisons(session: () => MountedSession, values: () => readonly RequestMetric[]) {
+      const signature = createMemo(() => JSON.stringify(values().map(({ id, state, input, cacheComparison }) => ({ id, state, input, cacheComparison }))))
+      const [saved, setSaved] = createSignal<{ key: string; values: Record<string, CacheComparison> }>({ key: "", values: {} })
+      createEffect(() => {
+        const current = session()
+        const metrics = JSON.parse(signature()) as Pick<RequestMetric, "id" | "cacheComparison">[]
+        const previous = untrack(saved)
+        const comparisons = Object.fromEntries(metrics.flatMap((metric) => {
+          const comparison = metric.cacheComparison ?? (previous.key === current.key ? previous.values[metric.id] : undefined)
+          return comparison ? [[metric.id, comparison]] : []
+        })) as Record<string, CacheComparison>
+        setSaved({ key: current.key, values: comparisons })
+        const missing = [...new Set(metrics.filter((metric) => !comparisons[metric.id]).map((metric) => metric.id))]
+        if (!current.location || !missing.length) return
+        const controller = new AbortController()
+        const allowed = new Set(metrics.map((metric) => metric.id))
+        void (async () => {
+          for (let index = 0; index < missing.length; index += 500) {
+            try {
+              const found = await current.server.client.rpc(CacheReuse).get({ sessionID: current.id, messageIDs: missing.slice(index, index + 500) },
+                { location: current.location, signal: controller.signal }) as Record<string, CacheComparison>
+              if (controller.signal.aborted) return
+              setSaved((old) => ({ key: current.key, values: { ...Object.fromEntries(Object.entries(found).filter(([id]) => allowed.has(id))), ...old.values } }))
+            } catch { if (controller.signal.aborted) return }
+          }
+        })()
+        onCleanup(() => controller.abort())
+      })
+      createEffect(() => {
+        const current = session()
+        const stop = current.server.client.rpc(CacheReuse).events.on("updated", (event) => {
+          const data = event.data as { sessionID: string; messageID: string; comparison: CacheComparison }
+          if (data.sessionID !== current.id || session().key !== current.key || !values().some((value) => value.id === data.messageID)) return
+          setSaved((old) => ({ key: current.key, values: { ...(old.key === current.key ? old.values : {}), [data.messageID]: data.comparison } }))
+        })
+        onCleanup(stop)
+      })
+      return createMemo(() => saved().key === session().key ? saved().values : {})
+    }
+
     function useValues(session: () => MountedSession) {
       const raw = createMemo(() => values(session()))
+      const comparisons = useComparisons(session, raw)
       const ids = createMemo(() => JSON.stringify([...new Set(raw().flatMap((value) => value.responseID ? [value.responseID] : []))]))
       const lookups = createMemo(() => JSON.stringify(raw().flatMap((value) => value.responseID && value.input !== undefined
         && value.output !== undefined && value.reasoning !== undefined && value.cacheRead !== undefined
@@ -98,11 +140,14 @@ export default Plugin.define({
         setLive({})
         const stop = client.rpc(Channels).events.on("updated", (event) => {
           const data = event.data as { sessionID: string; responseID: string; channel: string }
-          if (data.sessionID === current.id && key === session().key) setLive((old) => ({ ...old, [data.responseID]: data.channel }))
+          if (data.sessionID === current.id && key === session().key) {
+            const allowed = new Set(raw().flatMap((value) => value.responseID ? [value.responseID] : []))
+            if (allowed.has(data.responseID)) setLive((old) => ({ ...Object.fromEntries(Object.entries(old).filter(([id]) => allowed.has(id))), [data.responseID]: data.channel }))
+          }
         })
         onCleanup(stop)
       })
-      return createMemo(() => raw().map((value) => ({ ...value, channel: value.channel ?? (value.responseID
+      return createMemo(() => raw().map((value) => ({ ...value, cacheComparison: comparisons()[value.id] ?? value.cacheComparison, channel: value.channel ?? (value.responseID
         ? live()[value.responseID] ?? (stored()?.key === session().key ? stored()?.channels[value.responseID] : undefined)
         : undefined) })))
     }
@@ -180,7 +225,7 @@ export default Plugin.define({
         <div role="cell" class="rm-request-identity" title={`${props.entry.sessionTitle || props.entry.sessionID}\n${value().provider}/${value().model}\n${value().id}`}>
           <div class="rm-model">{value().model}</div>
           <div class="rm-meta"><time dateTime={new Date(value().created).toISOString()}>{new Date(value().created).toLocaleTimeString()}</time><span classList={{ "rm-error": value().state === "error" }}>{value().state === "running" ? "生成中" : value().state === "error" ? "失败" : "完成"}</span><span>{props.other ? props.entry.sessionTitle || props.entry.sessionID : "本会话"}</span></div>
-          <div class="rm-row-tokens" title={`总输入 ${count(value().input)}\n普通输入 ${count(value().uncached)}\n缓存读取 ${count(value().cacheRead)}\n缓存写入 ${count(value().cacheWrite)}\n输出 ${count(value().output)}\n思考 ${count(value().reasoning)}`}>入 {count(value().input)} · 出 {count(value().output)} · 读 {count(value().cacheRead)}</div>
+          <div class="rm-row-tokens" title={`总输入 ${count(value().input)}\n普通输入 ${count(value().uncached)}\n缓存读取 ${count(value().cacheRead)}\n缓存写入 ${count(value().cacheWrite)}\n输出 ${count(value().output)}\n思考 ${count(value().reasoning)}\n\n${cacheComparisonDetail(value().cacheComparison)}`}>缓存丢失 {count(value().cacheComparison?.lostInput)} · 入 {count(value().input)} · 出 {count(value().output)} · 读 {count(value().cacheRead)}</div>
         </div>
         <div role="cell" class="rm-cost" title={billingDetail(value(), props.entry.hundredths)}><div>{dollars(cost(value(), props.entry.hundredths))}</div><div class="rm-row-channel" title={value().channel ?? "渠道未知"}>{value().channel ?? "—"}</div></div>
         <div role="cell" class="rm-row-performance" title={thresholds}><div style={{ color: color("ttft", value().ttft) }}>{decimal(value().ttft)}<small> s</small></div><div style={{ color: color("tps", value().tps) }}>{decimal(value().tps)}<small> t/s</small></div></div>
@@ -283,7 +328,7 @@ export default Plugin.define({
         : status()?.blocked ? `单线程探测 ${status()!.trialSamples}/5 · 异常 ${status()!.trialBad} · ${leader() === props.session.id ? "本会话" : leader() ? leader()!.slice(-8) : "待选线程"}${status()!.probing ? "生成中" : ""} · 排队 ${status()!.waiting}`
         : `正常 · 最近 ${status()!.recent}/5 · 异常 ${status()!.bad}`
       return <section class="rm-guard" aria-label="缓存止损设置">
-        <div class="rm-guard-options"><label title="同一提供商与模型共享；5 次有效调用中出现 2 次低缓存高费用调用时延迟。"><input type="checkbox" checked={status()?.enabled ?? false} disabled={unavailable() || saving() || !status()?.available} onChange={(event) => void save({ enabled: event.currentTarget.checked })} /><strong>低缓存延迟</strong></label>
+        <div class="rm-guard-options"><label title="同一提供商与模型共享；原有上下文复用缓存率低于 60% 且费用超过 $0.01 才算异常。5 次有效调用出现 2 次异常时延迟；无法比较时跳过采样。"><input type="checkbox" checked={status()?.enabled ?? false} disabled={unavailable() || saving() || !status()?.available} onChange={(event) => void save({ enabled: event.currentTarget.checked })} /><strong>低复用缓存延迟</strong></label>
           <label title="延迟步长由 1 分钟改为 2 分钟；默认范围变为 2、4、6、8、10 分钟。"><input type="checkbox" checked={status()?.highDelayStep ?? false} disabled={unavailable() || saving() || !status()?.available} onChange={(event) => void save({ highDelayStep: event.currentTarget.checked })} />高延迟步长 ×2</label>
           <label title="立即放行当前线程及所有后代子会话，跳过共享延迟。"><input type="checkbox" checked={thread()?.unrestricted ?? false} disabled={!thread() || threadSaving()} onChange={(event) => void saveThread(event.currentTarget.checked)} />本线程及子会话不受限<Show when={thread()?.inherited}><span class="rm-meta">（继承）</span></Show></label></div>
         <p class="rm-guard-model">{status()?.available ? `${status()!.providerID} / ${status()!.modelID}` : "尚未选择模型"}</p>
@@ -348,25 +393,37 @@ export default Plugin.define({
         setChannels({})
         const stopChannels = session.server.client.rpc(Channels).events.on("updated", (event) => {
           const data = event.data as { sessionID: string; responseID: string; channel: string }
-          if (data.sessionID === session.id) setChannels((old) => ({ ...old, [data.responseID]: data.channel }))
+          if (data.sessionID !== session.id || session.key !== props.session.key) return
+          const allowed = new Set(feed().filter((entry) => entry.sessionID === session.id).flatMap((entry) => entry.metric.responseID ? [entry.metric.responseID] : []))
+          if (allowed.has(data.responseID)) setChannels((old) => ({ ...Object.fromEntries(Object.entries(old).filter(([id]) => allowed.has(id))), [data.responseID]: data.channel }))
         })
-        onCleanup(stopChannels)
+        const stopComparisons = session.server.client.rpc(CacheReuse).events.on("updated", (event) => {
+          const data = event.data as { sessionID: string; messageID: string; comparison: CacheComparison }
+          if (session.key !== props.session.key) return
+          setFeed((old) => old.map((entry) => entry.sessionID === data.sessionID && entry.metric.id === data.messageID
+            ? { ...entry, metric: { ...entry.metric, cacheComparison: data.comparison } } : entry))
+        })
+        onCleanup(() => { stopChannels(); stopComparisons() })
       })
       const loadedIDs = createMemo(() => new Set(feed().filter((entry) => entry.sessionID === props.session.id).map((entry) => entry.metric.id)))
       const current = createMemo(() => {
         const session = props.session
         const ids = loadedIDs()
+        const saved = new Map(feed().filter((entry) => entry.sessionID === session.id).map((entry) => [entry.metric.id, entry.metric.cacheComparison]))
         return new Map(requests(session.server.data.session.message.list(session.id).filter((message) => ids.has(message.id)),
-          session.server.data.session.get(session.id)?.revert?.messageID).map((metric) => [metric.id, metric]))
+          session.server.data.session.get(session.id)?.revert?.messageID).map((metric) => [metric.id, { ...metric, cacheComparison: metric.cacheComparison ?? saved.get(metric.id) }]))
       })
+      const comparisons = useComparisons(() => props.session, () => [...current().values()])
       const list = createMemo(() => {
         const session = props.session
         return feed().map((entry) => {
           const own = entry.sessionID === session.id
           const metric = own ? current().get(entry.metric.id) ?? entry.metric : entry.metric
+          const responseID = metric.responseID ?? entry.metric.responseID
           return { ...entry, hundredths: own ? multiplier(session)
             : storedSettings(session.server.data.session.get(entry.sessionID)?.metadata).hundredths ?? entry.hundredths,
-          metric: { ...metric, channel: metric.channel ?? (own && metric.responseID ? channels()[metric.responseID] : undefined) ?? entry.metric.channel } }
+          metric: { ...metric, responseID, channel: metric.channel ?? (own && responseID ? channels()[responseID] : undefined) ?? entry.metric.channel,
+            cacheComparison: (own ? comparisons()[metric.id] : undefined) ?? metric.cacheComparison ?? entry.metric.cacheComparison } }
         })
       })
       const windowStart = createMemo(() => Math.max(0, Math.floor(scrollTop() / rowHeight) - 4))
@@ -413,14 +470,15 @@ export default Plugin.define({
       .rm-chat-spacer{display:block;height:0;min-height:0;margin:0;padding:0;border:0;flex:none;pointer-events:none}
       .rm-gutter-badge{padding:1px 0 1px 9px;border-left:2px solid color-mix(in srgb,currentColor 15%,transparent);font-size:10px;line-height:1.5;color:inherit}
       .rm-gutter-badge+.rm-gutter-badge{margin-top:10px}
-      .rm-gutter-cost{display:flex;align-items:center;gap:6px;color:var(--rm-good);font-size:11px;white-space:nowrap;cursor:help;margin-bottom:4px}.rm-gutter-cost>span{color:var(--rm-muted);font-size:10px}.rm-gutter-cost>.rm-channel{margin-left:auto;font-weight:400}
-      .rm-gutter-columns{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;align-items:start}.rm-gutter-badge dl{display:grid;grid-template-columns:auto auto;column-gap:5px;margin:0}.rm-gutter-badge dt{color:var(--rm-muted);font-weight:400;white-space:nowrap}.rm-gutter-badge dd{margin:0;text-align:right;white-space:nowrap}.rm-gutter-tokens{padding-left:10px;border-left:1px solid color-mix(in srgb,currentColor 12%,transparent)}
+      .rm-gutter-cost{display:flex;align-items:center;flex-wrap:wrap;gap:2px 6px;color:var(--rm-good);font-size:11px;white-space:nowrap;cursor:help;margin-bottom:4px}.rm-gutter-cost>span{color:var(--rm-muted);font-size:10px}.rm-gutter-cost>.rm-channel{margin-left:auto;font-weight:400}
+      .rm-gutter-columns{position:relative;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;align-items:start}.rm-gutter-columns::before{content:"";position:absolute;inset-block:0;left:50%;transform:translateX(-.5px);border-left:1px solid color-mix(in srgb,currentColor 12%,transparent);pointer-events:none}.rm-gutter-badge dl{display:grid;grid-template-columns:auto auto;column-gap:5px;margin:0}.rm-gutter-badge dt{color:var(--rm-muted);font-weight:400;white-space:nowrap}.rm-gutter-badge dd{margin:0;text-align:right;white-space:nowrap}
       .rm-heading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:12px;border-bottom:1px solid color-mix(in srgb,currentColor 10%,transparent)}
       .rm-heading>div:first-child{display:flex;align-items:baseline;gap:8px}.rm-heading strong{font-size:14px;font-weight:600}.rm-heading>div>span,.rm-meta{color:var(--rm-muted)}.rm-heading-actions{display:flex;align-items:center;gap:12px}
       .rm-scroll{display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden;padding:0 12px 12px}.rm-scroll>.rm-guard,.rm-scroll>.rm-list-controls,.rm-scroll>.rm-list-heading{flex-shrink:0}
       .rm-cache-rail-mount{position:absolute;right:12px;width:44px;z-index:6;pointer-events:none;overflow:hidden}.rm-cache-rail-mount[hidden]{display:none}.rm-cache-rail-mount>div{height:100%}.rm-cache-rail{display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:9px;height:100%;width:100%;min-height:0;overflow:hidden;box-sizing:border-box;contain:layout style}.rm-cache-stroke{display:block;flex:0 0 3px;width:100%;border-radius:2px;cursor:help;pointer-events:auto}.rm-cache-rail:empty::after{content:"";display:block;width:100%;height:3px;background:var(--rm-muted);opacity:.25;border-radius:2px}
       .rm-cache-stroke.rm-cache-low{background-color:var(--rm-bad)!important;animation:rm-cache-alert 1s linear infinite}@keyframes rm-cache-alert{from{opacity:1}to{opacity:0}}
-      .rm-cache-stroke:focus-visible{outline:2px solid var(--rm-muted);outline-offset:3px}.rm-cache-preview{position:fixed;z-index:10000;pointer-events:none;padding:12px;box-sizing:border-box;border-radius:6px;background:light-dark(#fff,#171717);color:var(--text-strong,light-dark(#222,#eee));box-shadow:0 4px 20px #0003;font-family:inherit;font-size:12px;font-variant-numeric:tabular-nums}.rm-cache-preview .rm-request{height:68px;padding:0;border:0;grid-template-columns:minmax(0,1fr) minmax(0,88px) minmax(0,64px) minmax(0,64px)}.rm-cache-preview .rm-request:hover{background:transparent}
+      .rm-cache-stroke:focus-visible{outline:2px solid var(--rm-muted);outline-offset:3px}
+      .rm-cache-preview{position:fixed;z-index:10000;pointer-events:none;padding:12px;box-sizing:border-box;max-height:calc(100vh - 24px);overflow:hidden;border-radius:6px;background:light-dark(#fff,#171717);color:var(--text-strong,light-dark(#222,#eee));box-shadow:0 4px 20px #0003;font-family:inherit;font-size:12px;font-variant-numeric:tabular-nums}.rm-cache-preview .rm-request{height:68px;padding:0;border:0;grid-template-columns:minmax(0,1fr) minmax(0,88px) minmax(0,64px) minmax(0,64px)}.rm-cache-preview .rm-request:hover{background:transparent}.rm-cache-comparison{margin-top:4px;padding-top:8px;border-top:1px solid color-mix(in srgb,currentColor 12%,transparent);line-height:1.5;overflow-wrap:anywhere}.rm-cache-summary{display:flex;flex-wrap:wrap;gap:4px 12px}.rm-cache-comparison p{margin:4px 0 0;font-size:10px;color:var(--rm-muted);white-space:pre-line}
       .rm-guard{padding:10px 0;border-bottom:1px solid color-mix(in srgb,currentColor 10%,transparent);line-height:1.65}.rm-guard label,.rm-list-controls label{display:flex;align-items:center;gap:5px;cursor:pointer;white-space:nowrap}.rm-guard input,.rm-list-controls input{accent-color:var(--rm-good);margin:0}.rm-guard p{margin:5px 0;color:var(--rm-muted);font-size:11px}.rm-guard-status{margin-top:6px;font-size:11px;color:var(--rm-good)}.rm-guard [role=alert],.rm-feed-error{color:var(--rm-bad);font-size:11px}.rm-guard-options{display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px;font-size:11px}
       .rm-guard-model{overflow-wrap:anywhere}.rm-guard-range{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:11px}.rm-guard-range label{gap:4px}.rm-guard-range input{width:44px;padding:3px;border:1px solid color-mix(in srgb,currentColor 18%,transparent);border-radius:4px;background:transparent;color:inherit;font:inherit}.rm-guard-range button,.rm-refresh{padding:4px 7px;border:1px solid color-mix(in srgb,currentColor 18%,transparent);border-radius:4px;background:transparent;color:inherit;font:inherit;cursor:pointer}.rm-guard-range button:disabled,.rm-refresh:disabled{opacity:.5;cursor:default}.rm-refresh:hover:enabled{background:color-mix(in srgb,currentColor 6%,transparent)}
       .rm-list-controls{display:flex;align-items:center;gap:8px;padding:8px 0;font-size:11px}.rm-requests{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-gutter:stable;overflow-anchor:none}.rm-request,.rm-list-heading{display:grid;grid-template-columns:minmax(0,1fr) 88px 64px 64px;column-gap:8px;align-items:center;width:100%;box-sizing:border-box;text-align:right;font-size:11px;line-height:1.5}.rm-list-heading{padding:4px 0;color:var(--rm-muted);font-size:10px;border-bottom:1px solid color-mix(in srgb,currentColor 12%,transparent);padding-inline-end:16px}.rm-list-heading>span:first-child{text-align:left}.rm-request{height:68px;padding:7px 0;border-bottom:1px solid color-mix(in srgb,currentColor 8%,transparent);contain:layout style}.rm-request>div{min-width:0;overflow:hidden}.rm-request-identity{text-align:left}.rm-model{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}.rm-cost{white-space:nowrap;font-weight:500;cursor:help}.rm-meta{font-size:10px}.rm-request .rm-meta{display:flex;gap:5px;overflow:hidden;white-space:nowrap}.rm-request .rm-meta>span:last-child{overflow:hidden;text-overflow:ellipsis}.rm-row-tokens,.rm-row-channel{font-size:10px;font-weight:400;color:var(--rm-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rm-row-channel{margin-top:4px}.rm-row-performance{display:flex;flex-direction:column;gap:4px;white-space:nowrap}.rm-row-performance small{display:inline;font-size:10px;font-weight:400;color:inherit}.rm-error{color:var(--rm-bad)}.rm-request.rm-other,.rm-request.rm-other *{color:var(--rm-muted)!important}.rm-request:hover{background:color-mix(in srgb,currentColor 3%,transparent)}.rm-empty{padding:16px 0;color:var(--rm-muted);line-height:1.7}.rm-load-more{display:block;width:100%;padding:12px 0;border:0;background:transparent;color:var(--rm-muted);font:inherit;font-size:11px;cursor:pointer}.rm-load-more:disabled{opacity:.5;cursor:default}

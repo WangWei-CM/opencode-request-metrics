@@ -1,4 +1,5 @@
 import { channelFrom } from "./channel.ts"
+import type { CacheComparison } from "./cache-reuse.ts"
 
 export interface Usage {
   input: number
@@ -35,6 +36,7 @@ export interface RequestMetric {
   cacheRead: number | undefined
   cacheWrite: number | undefined
   hitRate: number | undefined
+  cacheComparison?: CacheComparison
   seconds: number | undefined
   tps: number | undefined
   ttft: number | undefined

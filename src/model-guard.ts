@@ -1,5 +1,6 @@
 import { guardResult, initialGuard, type GuardReason } from "./guard-policy.ts"
 import type { Usage } from "./metrics.ts"
+import type { CacheComparison } from "./cache-reuse.ts"
 
 export interface Config {
   enabled: boolean
@@ -124,6 +125,7 @@ export class ModelGuard {
     sessionID: string
     messageID: string
     tokens?: Usage
+    cacheComparison?: CacheComparison
     hundredths: number
     exempt?: boolean | "first" | "subagent"
     probeToken?: number
@@ -149,6 +151,7 @@ export class ModelGuard {
     const value = guardResult(initialGuard(), {
       id: input.messageID,
       tokens: input.tokens,
+      cacheComparison: input.cacheComparison,
       exemption: typeof exempt === "string" ? exempt : exempt ? "first" : undefined,
     }, input.hundredths)
     const known = value.hitRate !== undefined && Number.isFinite(value.hitRate)

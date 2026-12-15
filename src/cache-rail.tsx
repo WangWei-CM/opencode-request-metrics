@@ -3,14 +3,19 @@ import { Portal } from "solid-js/web"
 import type { MountedSession } from "@opencode/plugin/gui"
 import { cost, count, decimal, defaultMultiplier, dollars, metric, percent, performanceColor } from "./metrics"
 import { createRequestFeed, type FeedEntry } from "./request-feed"
-import { CacheGuard, Channels } from "./rpc"
+import { CacheGuard, CacheReuse, Channels } from "./rpc"
 import { storedSettings } from "./settings"
+import type { CacheComparison } from "./cache-reuse"
 
 type Selection = { providerID: string; modelID: string }
 type RailEntry = FeedEntry & { live?: boolean }
 const key = (entry: FeedEntry) => `${entry.sessionID}:${entry.metric.id}`
 const order = (a: FeedEntry, b: FeedEntry) => b.metric.created - a.metric.created
   || b.metric.id.localeCompare(a.metric.id) || a.sessionID.localeCompare(b.sessionID)
+const reusedRate = (comparison: CacheComparison | undefined): number | undefined => {
+  const rate = comparison?.reusedRate
+  return comparison?.status === "estimated" && rate !== undefined && Number.isFinite(rate) && rate >= 0 && rate <= 1 ? rate : undefined
+}
 
 /** Keep the model history beside the chat viewport, outside its scrolling content. */
 export function CacheRail(props: { session: MountedSession; anchor: HTMLElement; active: boolean; refresh?: number }) {
@@ -86,6 +91,7 @@ export function CacheRail(props: { session: MountedSession; anchor: HTMLElement;
 /** A separate, bounded history of the selected model, independent of the request table. */
 function CacheHistory(props: { session: MountedSession; refresh: number }) {
   let rail!: HTMLDivElement
+  let previewElement: HTMLDivElement | undefined
   const tooltipID = `rm-cache-preview-${createUniqueId()}`
   const [capacity, setCapacity] = createSignal(0)
   const [fallback, setFallback] = createSignal<Selection>()
@@ -103,22 +109,28 @@ function CacheHistory(props: { session: MountedSession; refresh: number }) {
     const rect = target.getBoundingClientRect()
     const width = Math.min(440, Math.max(0, window.innerWidth - 24))
     const position = { width, left: Math.max(12, Math.min(window.innerWidth - width - 12, rect.left - width - 12)),
-      top: Math.max(12, Math.min(window.innerHeight - 104, rect.top - 44)) }
+      top: Math.max(12, Math.min(window.innerHeight - 192, rect.top - 44)) }
     const cached = details.get(key(entry))
-    const initial = { ...(cached ?? entry),
+    const initial = { ...(cached ?? entry), metric: { ...(cached ?? entry).metric,
+      cacheComparison: entry.metric.cacheComparison ?? cached?.metric.cacheComparison },
       hundredths: storedSettings(session.server.data.session.get(entry.sessionID)?.metadata).hundredths
         ?? (cached ?? entry).hundredths }
     setPreview({ ...position, entry: initial })
     void (async () => {
-      const [info, message] = await Promise.allSettled([
+      const [info, message, comparison] = await Promise.allSettled([
         session.server.client.session.get({ sessionID: entry.sessionID }, { signal: controller.signal }),
         entry.live && !cached
           ? session.server.client.session.message.get({ sessionID: entry.sessionID, messageID: entry.metric.id }, { signal: controller.signal })
           : Promise.resolve(undefined),
+        initial.metric.cacheComparison ? Promise.resolve(undefined)
+          : session.server.client.rpc(CacheReuse).get({ sessionID: entry.sessionID, messageIDs: [entry.metric.id] },
+            { location: session.location, signal: controller.signal }).then((value) => value as Record<string, CacheComparison>),
       ])
       if (controller.signal.aborted) return
+      const fresh = message.status === "fulfilled" && message.value?.type === "assistant" ? metric(message.value) : initial.metric
       let value: FeedEntry = { ...initial,
-        ...(message.status === "fulfilled" && message.value?.type === "assistant" ? { metric: metric(message.value) } : {}),
+        metric: { ...fresh, responseID: fresh.responseID ?? initial.metric.responseID, channel: fresh.channel ?? initial.metric.channel,
+          cacheComparison: fresh.cacheComparison ?? (comparison.status === "fulfilled" ? comparison.value?.[entry.metric.id] : undefined) ?? initial.metric.cacheComparison },
         ...(info.status === "fulfilled" ? { sessionTitle: info.value.title ?? "",
           hundredths: storedSettings(info.value.metadata).hundredths ?? defaultMultiplier } : {}),
       }
@@ -130,11 +142,24 @@ function CacheHistory(props: { session: MountedSession; refresh: number }) {
         if (channel) value = { ...value, metric: { ...value.metric, channel } }
       }
       if (controller.signal.aborted) return
+      value = { ...value, metric: { ...value.metric, cacheComparison: details.get(key(value))?.metric.cacheComparison ?? value.metric.cacheComparison } }
       details.set(key(value), value)
       while (details.size > Math.max(1, capacity())) details.delete(details.keys().next().value!)
+      setEntries((old) => old.map((item) => key(item) === key(value)
+        ? { ...item, metric: { ...item.metric, cacheComparison: value.metric.cacheComparison } } : item))
       setPreview({ ...position, entry: value })
     })()
   }
+  createEffect(() => {
+    void preview()
+    const frame = requestAnimationFrame(() => {
+      const current = preview()
+      if (!current || !previewElement?.isConnected) return
+      const top = Math.max(12, Math.min(current.top, window.innerHeight - previewElement.getBoundingClientRect().height - 12))
+      if (top !== current.top) setPreview({ ...current, top })
+    })
+    onCleanup(() => cancelAnimationFrame(frame))
+  })
   onCleanup(closePreview)
   const explicit = createMemo(() => {
     const model = props.session.server.data.session.get(props.session.id)?.model
@@ -174,6 +199,7 @@ function CacheHistory(props: { session: MountedSession; refresh: number }) {
     const controller = new AbortController()
     const started = new Map<string, { model: Selection; created: number }>()
     const live = new Map<string, RailEntry>()
+    const comparisons = new Map<string, CacheComparison>()
     let timer: ReturnType<typeof setTimeout> | undefined
     let loading = false
     let reload = false
@@ -181,11 +207,35 @@ function CacheHistory(props: { session: MountedSession; refresh: number }) {
     const matches = (entry: FeedEntry) => entry.metric.provider === model.providerID && entry.metric.model === model.modelID
       && entry.metric.state === "completed" && entry.metric.hitRate !== undefined
       && Number.isFinite(entry.metric.hitRate) && entry.metric.hitRate >= 0 && entry.metric.hitRate <= 1
+    const decorate = (entry: RailEntry, previous?: RailEntry): RailEntry => {
+      const cached = details.get(key(entry))
+      return { ...entry, metric: { ...entry.metric,
+        responseID: entry.metric.responseID ?? previous?.metric.responseID ?? cached?.metric.responseID,
+        channel: entry.metric.channel ?? previous?.metric.channel ?? cached?.metric.channel,
+        cacheComparison: comparisons.get(key(entry)) ?? entry.metric.cacheComparison ?? previous?.metric.cacheComparison ?? cached?.metric.cacheComparison } }
+    }
     const merge = (values: RailEntry[]) => {
-      const unique = new Map(values.filter(matches).map((entry) => [key(entry), entry]))
-      for (const [id, entry] of live) unique.set(id, entry)
+      const unique = new Map(values.filter(matches).map((entry) => [key(entry), decorate(entry)]))
+      for (const [id, entry] of live) unique.set(id, decorate(entry, unique.get(id)))
       return [...unique.values()].sort(order).slice(0, limit)
     }
+    const stopComparisons = session.server.client.rpc(CacheReuse).events.on("updated", (event) => {
+      const data = event.data as { sessionID: string; messageID: string; comparison: CacheComparison }
+      const id = `${data.sessionID}:${data.messageID}`
+      if (controller.signal.aborted || !(live.has(id) || started.has(id) || details.has(id) || entries().some((entry) => key(entry) === id))) return
+      comparisons.set(id, data.comparison)
+      while (comparisons.size > limit) comparisons.delete(comparisons.keys().next().value!)
+      if (live.has(id)) live.set(id, decorate(live.get(id)!))
+      if (details.has(id)) details.set(id, decorate(details.get(id)!))
+      setEntries((old) => old.map((entry) => key(entry) === id ? decorate(entry) : entry))
+      const current = preview()
+      if (current && key(current.entry) === id) {
+        const entry = decorate(current.entry)
+        details.set(id, entry)
+        while (details.size > limit) details.delete(details.keys().next().value!)
+        setPreview({ ...current, entry })
+      }
+    })
     const load = async () => {
       if (controller.signal.aborted) return
       if (loading) { reload = true; return }
@@ -263,30 +313,51 @@ function CacheHistory(props: { session: MountedSession; refresh: number }) {
         backoff = Math.min(10_000, backoff * 2)
       }
     }
-    onCleanup(() => { controller.abort(); clearTimeout(timer); reader.dispose(); started.clear(); live.clear() })
+    onCleanup(() => { controller.abort(); stopComparisons(); clearTimeout(timer); reader.dispose(); started.clear(); live.clear(); comparisons.clear() })
     void watch()
     void load()
   })
-  const visible = createMemo(() => entries().slice(0, capacity()).reverse())
-  const description = () => `当前所选提供商与模型的缓存命中率 · 所有会话及子会话 · 上旧下新 · 不受“只看本会话”筛选影响${selected() ? `\n${selected()!.providerID} / ${selected()!.modelID}` : "\n尚未选择模型"}${failed() ? "\n历史读取失败，点击刷新重试" : ""}`
-  const tooltip = (entry: FeedEntry) => `${entry.metric.model}\n${new Date(entry.metric.created).toLocaleString()} · 完成\n${entry.sessionTitle || entry.sessionID}\n${entry.sessionID}\n输入 ${count(entry.metric.input)} · 输出 ${count(entry.metric.output)} · 缓存读取 ${count(entry.metric.cacheRead)}\n费用 ${dollars(cost(entry.metric, entry.hundredths))} · 渠道 ${entry.metric.channel ?? "—"}\n首字 ${decimal(entry.metric.ttft)} s · 用时 ${decimal(entry.metric.duration)} s · 速度 ${decimal(entry.metric.tps)} t/s · 缓存命中 ${percent(entry.metric.hitRate)}`
+  const visible = createMemo(() => new Map(entries().slice(0, capacity()).reverse().map((entry) => [key(entry), entry])))
+  const description = () => `当前所选提供商与模型的复用缓存率（原有上下文估算） · 85% 黄、60% 红，低于 60% 闪烁；无法比较时灰色且不闪烁 · 所有会话及子会话 · 上旧下新 · 不受“只看本会话”筛选影响${selected() ? `\n${selected()!.providerID} / ${selected()!.modelID}` : "\n尚未选择模型"}${failed() ? "\n历史读取失败，点击刷新重试" : ""}`
   return <>
     <div class="rm-cache-rail" ref={rail!} role="list" aria-label={description()}>
-      <For each={visible()}>{(entry) => <span class="rm-cache-stroke" classList={{ "rm-cache-low": entry.metric.hitRate !== undefined && entry.metric.hitRate < 0.6 }} role="listitem" tabIndex={0}
-        data-rm-session={entry.sessionID} data-rm-message={entry.metric.id} aria-label={tooltip(entry)}
-        aria-describedby={preview() && key(preview()!.entry) === key(entry) ? tooltipID : undefined}
-        onMouseEnter={(event) => openPreview(entry, event.currentTarget)} onMouseLeave={closePreview}
-        onFocus={(event) => openPreview(entry, event.currentTarget)} onBlur={closePreview}
-        onKeyDown={(event) => { if (event.key === "Escape") closePreview() }}
-        style={{ "background-color": cacheStrokeColor(entry.metric.hitRate) }} />}</For>
+      <For each={[...visible().keys()]}>{(id) => <Show when={visible().get(id)}>{(entry) =>
+        <span class="rm-cache-stroke" classList={{ "rm-cache-low": reusedRate(entry().metric.cacheComparison) !== undefined && reusedRate(entry().metric.cacheComparison)! < 0.6 }} role="listitem" tabIndex={0}
+          data-rm-session={entry().sessionID} data-rm-message={entry().metric.id}
+          aria-label={`${entry().metric.model} · ${new Date(entry().metric.created).toLocaleString()} · 复用缓存率 ${percent(reusedRate(entry().metric.cacheComparison))}`}
+          aria-describedby={preview() && key(preview()!.entry) === id ? tooltipID : undefined}
+          onMouseEnter={(event) => openPreview(entry(), event.currentTarget)} onMouseLeave={closePreview}
+          onFocus={(event) => openPreview(entry(), event.currentTarget)} onBlur={closePreview}
+          onKeyDown={(event) => { if (event.key === "Escape") closePreview() }}
+          style={{ "background-color": cacheStrokeColor(reusedRate(entry().metric.cacheComparison)) }} />
+      }</Show>}</For>
     </div>
     <Show when={preview()}>{(value) => <Portal mount={document.body}>
-      <div class="rm-cache-preview" id={tooltipID} role="tooltip"
+      <div class="rm-cache-preview" id={tooltipID} role="tooltip" ref={previewElement}
         style={{ left: `${value().left}px`, top: `${value().top}px`, width: `${value().width}px` }}>
         <CachePreview entry={value().entry} />
       </div>
     </Portal>}</Show>
   </>
+}
+
+function unknownReason(value: CacheComparison | undefined): string {
+  if (value?.estimateReason) return ({
+    "features-missing": "旧快照缺少特征",
+    uncalibrated: "校准或覆盖不足",
+    uncertain: "估算不确定",
+    opaque: "前缀含不可计量内容",
+    "no-prefix": "无可计量共同前缀",
+    "format-changed": "接口或输入选项变化",
+  } as const)[value.estimateReason]
+  return ({
+    first: "正在建立基线",
+    "model-changed": "提供商或模型变化",
+    "context-changed": "上下文变化",
+    "input-shrank": "输入缩短",
+    unknown: "缺少快照或有效用量",
+    estimated: "结果不可比较",
+  } as const)[value?.status ?? "unknown"]
 }
 
 function cacheStrokeColor(rate: number | undefined): string {
@@ -301,12 +372,24 @@ function cacheStrokeColor(rate: number | undefined): string {
 
 function CachePreview(props: { entry: FeedEntry }) {
   const value = () => props.entry.metric
-  return <div class="rm-request">
+  const comparison = () => value().cacheComparison
+  const reuse = () => reusedRate(comparison())
+  const context = () => {
+    const cached = comparison()
+    if (!cached) return "缺少比较记录"
+    if (cached.basis === "retained-prefix") return `连续前缀 ≈${count(cached.retainedInput)} tokens · 校准 ${count(cached.estimateSamples)} · 验证 ${count(cached.validationSamples)}`
+    return `上次输入 ${count(cached.previousInput)} · 输入净增 ${count(cached.addedInput)}`
+  }
+  const range = () => {
+    const cached = comparison()
+    return cached?.basis === "retained-prefix" && cached.reuseLower !== undefined && cached.reuseUpper !== undefined
+      ? `复用范围 ${percent(cached.reuseLower)}～${percent(cached.reuseUpper)}` : undefined
+  }
+  return <><div class="rm-request">
     <div class="rm-request-identity">
       <div class="rm-model">{value().model}</div>
       <div class="rm-meta"><time dateTime={new Date(value().created).toISOString()}>{new Date(value().created).toLocaleTimeString()}</time>
-        <span classList={{ "rm-error": value().state === "error" }}>{value().state === "running" ? "生成中" : value().state === "error" ? "失败" : "完成"}</span>
-        <span>{props.entry.sessionTitle || props.entry.sessionID}</span></div>
+        <span>完成</span><span>{props.entry.sessionTitle || "未命名会话"}</span></div>
       <div class="rm-row-tokens">入 {count(value().input)} · 出 {count(value().output)} · 读 {count(value().cacheRead)}</div>
     </div>
     <div class="rm-cost"><div>{dollars(cost(value(), props.entry.hundredths))}</div><div class="rm-row-channel">{value().channel ?? "—"}</div></div>
@@ -314,5 +397,9 @@ function CachePreview(props: { entry: FeedEntry }) {
       <div style={{ color: performanceColor("tps", value().tps) }}>{decimal(value().tps)}<small> t/s</small></div></div>
     <div class="rm-row-performance"><div style={{ color: performanceColor("duration", value().duration) }}>{decimal(value().duration)}<small> s</small></div>
       <div style={{ color: performanceColor("hitRate", value().hitRate) }}>{percent(value().hitRate)}</div></div>
-  </div>
+  </div><div class="rm-cache-comparison">
+    <div class="rm-cache-summary"><span style={{ color: cacheStrokeColor(reuse()) }}>复用缓存率 {percent(reuse())}（估算）</span>
+      <span>缓存丢失 {count(comparison()?.lostInput)} tokens</span></div>
+    <p>{context()}{range() ? `\n${range()}` : ""}{reuse() === undefined ? `\n${unknownReason(comparison())} · 本次不参与延迟判定` : ""}</p>
+  </div></>
 }
