@@ -4,8 +4,8 @@ export const Preferences = Rpc.define({
   id: "request-metrics.preferences",
   methods: {
     update: {
-      input: { type: "object", properties: { sessionID: { type: "string" }, hundredths: { type: "integer", minimum: 0 }, toolsExpanded: { type: "boolean" }, cacheHitCurve: { type: "boolean" }, initialize: { type: "boolean" } }, required: ["sessionID"], additionalProperties: false },
-      output: { type: "object", properties: { hundredths: { type: "integer", minimum: 0 }, toolsExpanded: { type: "boolean" }, cacheHitCurve: { type: "boolean" } }, required: ["hundredths", "toolsExpanded", "cacheHitCurve"], additionalProperties: false },
+      input: { type: "object", properties: { sessionID: { type: "string" }, hundredths: { type: "integer", minimum: 0 }, toolsExpanded: { type: "boolean" }, initialize: { type: "boolean" } }, required: ["sessionID"], additionalProperties: false },
+      output: { type: "object", properties: { hundredths: { type: "integer", minimum: 0 }, toolsExpanded: { type: "boolean" } }, required: ["hundredths", "toolsExpanded"], additionalProperties: false },
     },
   },
   events: {},

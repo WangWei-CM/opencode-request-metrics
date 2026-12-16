@@ -18,10 +18,10 @@ export default Plugin.define({
           const session = await ctx.session.get({ sessionID })
           const saved = storedSettings(session.metadata)
           const update = initialize ? Object.fromEntries(Object.entries(patch).filter(([key]) => saved[key as keyof SessionSettings] === undefined)) : patch
-          const settings = { hundredths: 10, toolsExpanded: true, cacheHitCurve: false, ...saved, ...update }
+          const settings = { hundredths: 10, toolsExpanded: true, ...saved, ...update }
           const metadata = settingsMetadata(session.metadata, settings)
           await ctx.session.update({ sessionID, metadata: metadata as NonNullable<typeof session.metadata> })
-          return { hundredths: settings.hundredths, toolsExpanded: settings.toolsExpanded, cacheHitCurve: settings.cacheHitCurve }
+          return { hundredths: settings.hundredths, toolsExpanded: settings.toolsExpanded }
         })
         writes.set(sessionID, task)
         void task.then(() => { if (writes.get(sessionID) === task) writes.delete(sessionID) }, () => { if (writes.get(sessionID) === task) writes.delete(sessionID) })

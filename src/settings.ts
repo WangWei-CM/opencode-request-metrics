@@ -1,7 +1,6 @@
 export interface SessionSettings {
   hundredths: number
   toolsExpanded: boolean
-  cacheHitCurve: boolean
   cacheGuardUnrestricted: boolean
   cacheGuardUnrestrictedOwner: string
 }
@@ -15,7 +14,6 @@ export function storedSettings(metadata: unknown): Partial<SessionSettings> {
   return {
     ...(typeof value.hundredths === "number" && Number.isSafeInteger(value.hundredths) && value.hundredths >= 0 ? { hundredths: value.hundredths } : {}),
     ...(typeof value.toolsExpanded === "boolean" ? { toolsExpanded: value.toolsExpanded } : {}),
-    ...(typeof value.cacheHitCurve === "boolean" ? { cacheHitCurve: value.cacheHitCurve } : {}),
     ...(typeof value.cacheGuardUnrestricted === "boolean" ? { cacheGuardUnrestricted: value.cacheGuardUnrestricted } : {}),
     ...(typeof value.cacheGuardUnrestrictedOwner === "string" ? { cacheGuardUnrestrictedOwner: value.cacheGuardUnrestrictedOwner } : {}),
   }

@@ -34,7 +34,7 @@ function serverHitCurve(rates: number[]) {
 }
 
 /** Keep the model history beside the chat viewport, outside its scrolling content. */
-export function CacheRail(props: { session: MountedSession; anchor: HTMLElement; active: boolean; refresh?: number; curve?: boolean }) {
+export function CacheRail(props: { session: MountedSession; anchor: HTMLElement; active: boolean; refresh?: number; curve: boolean }) {
   const [mount, setMount] = createSignal<HTMLDivElement>()
   let root: HTMLElement | undefined
   let timeline: HTMLElement | undefined
@@ -45,7 +45,7 @@ export function CacheRail(props: { session: MountedSession; anchor: HTMLElement;
   let resize: ResizeObserver | undefined
   const sync = () => {
     frame = 0
-    if (host) { host.hidden = !props.active; host.classList.toggle("rm-cache-curve-mode", props.curve ?? false) }
+    if (host) { host.hidden = !props.active; host.classList.toggle("rm-cache-curve-mode", props.curve) }
     if (!props.active) return
     let ancestor = props.anchor.parentElement
     while (ancestor && !ancestor.querySelector('[data-slot="session-timeline-scroll"]')) ancestor = ancestor.parentElement
@@ -56,7 +56,7 @@ export function CacheRail(props: { session: MountedSession; anchor: HTMLElement;
       root = ancestor
       host = document.createElement("div")
       host.className = "rm-cache-rail-mount"
-      host.classList.toggle("rm-cache-curve-mode", props.curve ?? false)
+      host.classList.toggle("rm-cache-curve-mode", props.curve)
       root.append(host)
       setMount(host)
       observer?.disconnect()
@@ -101,7 +101,7 @@ export function CacheRail(props: { session: MountedSession; anchor: HTMLElement;
     host?.remove()
   })
   return <Show when={props.active && mount()}>{(target) => <Portal mount={target()}>
-    <CacheHistory session={props.session} refresh={props.refresh ?? 0} curve={props.curve ?? false} />
+    <CacheHistory session={props.session} refresh={props.refresh ?? 0} curve={props.curve} />
   </Portal>}</Show>
 }
 

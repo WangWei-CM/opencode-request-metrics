@@ -17,6 +17,7 @@ type FeedEntry = { sessionID: string; sessionTitle: string; hundredths: number; 
 export default Plugin.define({
   stores: {
     billing: Store.session(Schema.Struct({ hundredths: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)) }), { hundredths: defaultMultiplier }),
+    appearance: Store.global(Schema.Struct({ cacheHitCurve: Schema.Boolean }), { cacheHitCurve: true }),
   },
   setup(ctx) {
     const panelKey = `${ctx.id}:requests`
@@ -32,7 +33,6 @@ export default Plugin.define({
     const settings = (session: MountedSession) => ({
       hundredths: ctx.stores.billing(session).value?.hundredths ?? defaultMultiplier,
       toolsExpanded: true,
-      cacheHitCurve: false,
       cacheGuardUnrestricted: false,
       ...storedSettings(session.server.data.session.get(session.id)?.metadata),
       ...pending()[session.key],
@@ -215,7 +215,7 @@ export default Plugin.define({
       return <span class="rm-session-anchor" ref={anchor!}>
         <Show when={left()}>{(target) => <Portal mount={target()}><Multiplier session={props.session} /><button class="rm-tools-toggle" type="button" title="仅展开或折叠“使用 X 个工具”分组；文件修改与执行详情可单独展开。" aria-expanded={settings(props.session).toolsExpanded} onClick={() => void savePreferences(props.session, { toolsExpanded: !settings(props.session).toolsExpanded })}>{settings(props.session).toolsExpanded ? "折叠工具组" : "展开工具组"}</button></Portal>}</Show>
         <Annotations anchor={anchor!} active={props.active} values={list()} multiplier={multiplier(props.session)} toolsExpanded={settings(props.session).toolsExpanded} />
-        <CacheRail session={props.session} anchor={anchor!} active={props.active} refresh={railRefresh()} curve={settings(props.session).cacheHitCurve} />
+        <CacheRail session={props.session} anchor={anchor!} active={props.active} refresh={railRefresh()} curve={ctx.stores.appearance.value.cacheHitCurve} />
       </span>
     }
 
@@ -448,8 +448,7 @@ export default Plugin.define({
         <header class="rm-heading"><div><strong>请求统计</strong><span>已加载 {list().length} 次</span></div><div class="rm-heading-actions"><Multiplier session={props.session} /><button class="rm-refresh" type="button" disabled={loading()} onClick={() => { setRefresh((value) => value + 1); setRailRefresh((value) => value + 1) }}>{loading() ? "加载中…" : "刷新"}</button></div></header>
         <div class="rm-scroll">
           <GuardControl session={props.session} refresh={refresh()} />
-          <div class="rm-appearance" role="group" aria-label="外观选项"><span>外观</span><label title="将右侧服务器命中率连成平滑折线，向右以半透明蓝色填充；按当前会话保存。"><input type="checkbox" checked={settings(props.session).cacheHitCurve} onChange={(event) => void savePreferences(props.session, { cacheHitCurve: event.currentTarget.checked })} />服务器命中率平滑折线</label>
-            <Show when={saveErrors()[props.session.key]}><span class="rm-feed-error" role="alert">外观设置保存失败，请重新勾选重试。</span></Show></div>
+          <div class="rm-appearance" role="group" aria-label="全局外观选项"><span>外观（全局）</span><label title="所有会话与工作区共用，默认开启；取消勾选改为蓝条。折线向右以半透明蓝色填充。"><input type="checkbox" checked={ctx.stores.appearance.value.cacheHitCurve} onChange={(event) => { const checked = event.currentTarget.checked; ctx.stores.appearance.update((draft) => { draft.cacheHitCurve = checked }) }} />服务器命中率平滑折线</label></div>
           <div class="rm-list-controls"><label><input type="checkbox" checked={onlyCurrent()} onChange={(event) => setOnlyCurrent(event.currentTarget.checked)} />只看本会话</label></div>
           <Show when={feedError()}><p class="rm-feed-error" role="status">历史请求读取失败，点击刷新重试。</p></Show>
           <div class="rm-list-heading" aria-hidden="true"><span>模型 / 会话</span><span>费用 / 渠道</span><span>首字 / 速度</span><span>耗时 / 缓存</span></div>

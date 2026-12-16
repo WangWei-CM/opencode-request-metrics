@@ -19,6 +19,14 @@ test("partial updates preserve multiplier zero and the existing expansion prefer
   assert.deepEqual(storedSettings({ "request-metrics": { hundredths: -1, toolsExpanded: "true" } }), {})
 })
 
+test("legacy per-session chart styles are ignored while billing and tool preferences remain", () => {
+  for (const cacheHitCurve of [false, true]) {
+    const initial = { "request-metrics": { hundredths: 8, toolsExpanded: false, cacheHitCurve } }
+    assert.deepEqual(storedSettings(initial), { hundredths: 8, toolsExpanded: false })
+    assert.deepEqual(storedSettings(settingsMetadata(initial, { toolsExpanded: true })), { hundredths: 8, toolsExpanded: true })
+  }
+})
+
 test("thread exemption settings preserve billing and identify inherited copies", () => {
   const metadata = settingsMetadata({ unrelated: "kept" }, { hundredths: 8, cacheGuardUnrestricted: true, cacheGuardUnrestrictedOwner: "root" })
   const value = storedSettings(JSON.parse(JSON.stringify(metadata)))

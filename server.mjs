@@ -83,8 +83,8 @@ var Preferences = Rpc.define({
   id: "request-metrics.preferences",
   methods: {
     update: {
-      input: { type: "object", properties: { sessionID: { type: "string" }, hundredths: { type: "integer", minimum: 0 }, toolsExpanded: { type: "boolean" }, cacheHitCurve: { type: "boolean" }, initialize: { type: "boolean" } }, required: ["sessionID"], additionalProperties: false },
-      output: { type: "object", properties: { hundredths: { type: "integer", minimum: 0 }, toolsExpanded: { type: "boolean" }, cacheHitCurve: { type: "boolean" } }, required: ["hundredths", "toolsExpanded", "cacheHitCurve"], additionalProperties: false }
+      input: { type: "object", properties: { sessionID: { type: "string" }, hundredths: { type: "integer", minimum: 0 }, toolsExpanded: { type: "boolean" }, initialize: { type: "boolean" } }, required: ["sessionID"], additionalProperties: false },
+      output: { type: "object", properties: { hundredths: { type: "integer", minimum: 0 }, toolsExpanded: { type: "boolean" } }, required: ["hundredths", "toolsExpanded"], additionalProperties: false }
     }
   },
   events: {}
@@ -213,7 +213,6 @@ function storedSettings(metadata) {
   return {
     ...typeof value.hundredths === "number" && Number.isSafeInteger(value.hundredths) && value.hundredths >= 0 ? { hundredths: value.hundredths } : {},
     ...typeof value.toolsExpanded === "boolean" ? { toolsExpanded: value.toolsExpanded } : {},
-    ...typeof value.cacheHitCurve === "boolean" ? { cacheHitCurve: value.cacheHitCurve } : {},
     ...typeof value.cacheGuardUnrestricted === "boolean" ? { cacheGuardUnrestricted: value.cacheGuardUnrestricted } : {},
     ...typeof value.cacheGuardUnrestrictedOwner === "string" ? { cacheGuardUnrestrictedOwner: value.cacheGuardUnrestrictedOwner } : {}
   };
@@ -1512,10 +1511,10 @@ var index_default = Plugin.define({
           const session = await ctx.session.get({ sessionID });
           const saved = storedSettings(session.metadata);
           const update = initialize ? Object.fromEntries(Object.entries(patch).filter(([key2]) => saved[key2] === void 0)) : patch;
-          const settings = { hundredths: 10, toolsExpanded: true, cacheHitCurve: false, ...saved, ...update };
+          const settings = { hundredths: 10, toolsExpanded: true, ...saved, ...update };
           const metadata = settingsMetadata(session.metadata, settings);
           await ctx.session.update({ sessionID, metadata });
-          return { hundredths: settings.hundredths, toolsExpanded: settings.toolsExpanded, cacheHitCurve: settings.cacheHitCurve };
+          return { hundredths: settings.hundredths, toolsExpanded: settings.toolsExpanded };
         });
         writes.set(sessionID, task);
         void task.then(() => {
