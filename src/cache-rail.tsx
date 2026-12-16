@@ -17,8 +17,24 @@ const reusedRate = (comparison: CacheComparison | undefined): number | undefined
   return comparison?.status === "estimated" && rate !== undefined && Number.isFinite(rate) && rate >= 0 && rate <= 1 ? rate : undefined
 }
 
+/** Connect request rows without letting smoothing invent hits beyond either neighbour. */
+function serverHitCurve(rates: number[]) {
+  const height = Math.max(0, rates.length * 12 - 9)
+  const points = rates.map((rate, index) => ({ x: 44 - Math.max(3, Math.min(40, rate * 44)), y: index * 12 + 1.5 }))
+  if (!points.length) return undefined
+  const first = points[0]!, last = points[points.length - 1]!
+  let line = `M ${first.x} 0 L ${first.x} ${first.y}`
+  for (let index = 1; index < points.length; index++) {
+    const before = points[index - 1]!, point = points[index]!
+    const middle = (before.y + point.y) / 2
+    line += ` C ${before.x} ${middle} ${point.x} ${middle} ${point.x} ${point.y}`
+  }
+  line += ` L ${last.x} ${height}`
+  return { height, line, area: `${line} L 56 ${height} L 56 0 Z` }
+}
+
 /** Keep the model history beside the chat viewport, outside its scrolling content. */
-export function CacheRail(props: { session: MountedSession; anchor: HTMLElement; active: boolean; refresh?: number }) {
+export function CacheRail(props: { session: MountedSession; anchor: HTMLElement; active: boolean; refresh?: number; curve?: boolean }) {
   const [mount, setMount] = createSignal<HTMLDivElement>()
   let root: HTMLElement | undefined
   let timeline: HTMLElement | undefined
@@ -29,7 +45,7 @@ export function CacheRail(props: { session: MountedSession; anchor: HTMLElement;
   let resize: ResizeObserver | undefined
   const sync = () => {
     frame = 0
-    if (host) host.hidden = !props.active
+    if (host) { host.hidden = !props.active; host.classList.toggle("rm-cache-curve-mode", props.curve ?? false) }
     if (!props.active) return
     let ancestor = props.anchor.parentElement
     while (ancestor && !ancestor.querySelector('[data-slot="session-timeline-scroll"]')) ancestor = ancestor.parentElement
@@ -40,6 +56,7 @@ export function CacheRail(props: { session: MountedSession; anchor: HTMLElement;
       root = ancestor
       host = document.createElement("div")
       host.className = "rm-cache-rail-mount"
+      host.classList.toggle("rm-cache-curve-mode", props.curve ?? false)
       root.append(host)
       setMount(host)
       observer?.disconnect()
@@ -77,19 +94,19 @@ export function CacheRail(props: { session: MountedSession; anchor: HTMLElement;
     window.addEventListener("resize", schedule)
     schedule()
   })
-  createEffect(() => { void props.active; void props.session; schedule() })
+  createEffect(() => { void props.active; void props.session; void props.curve; schedule() })
   onCleanup(() => {
     observer?.disconnect(); resize?.disconnect(); cancelAnimationFrame(frame)
     window.removeEventListener("resize", schedule)
     host?.remove()
   })
   return <Show when={props.active && mount()}>{(target) => <Portal mount={target()}>
-    <CacheHistory session={props.session} refresh={props.refresh ?? 0} />
+    <CacheHistory session={props.session} refresh={props.refresh ?? 0} curve={props.curve ?? false} />
   </Portal>}</Show>
 }
 
 /** A separate, bounded history of the selected model, independent of the request table. */
-function CacheHistory(props: { session: MountedSession; refresh: number }) {
+function CacheHistory(props: { session: MountedSession; refresh: number; curve: boolean }) {
   let rail!: HTMLDivElement
   let previewElement: HTMLDivElement | undefined
   const tooltipID = `rm-cache-preview-${createUniqueId()}`
@@ -318,9 +335,10 @@ function CacheHistory(props: { session: MountedSession; refresh: number }) {
     void load()
   })
   const visible = createMemo(() => new Map(entries().slice(0, capacity()).reverse().map((entry) => [key(entry), entry])))
-  const description = () => `当前所选提供商与模型的复用缓存率（原有上下文估算） · 底色 85% 黄、60% 红，低于 60% 闪烁；无法比较时灰色 · 蓝条表示服务器命中率，从右向左延伸，0% 为点，100% 仍露出左端底色 · 所有会话及子会话 · 上旧下新 · 不受“只看本会话”筛选影响${selected() ? `\n${selected()!.providerID} / ${selected()!.modelID}` : "\n尚未选择模型"}${failed() ? "\n历史读取失败，点击刷新重试" : ""}`
+  const curve = createMemo(() => props.curve ? serverHitCurve([...visible().values()].map((entry) => entry.metric.hitRate!)) : undefined)
+  const description = () => `当前所选提供商与模型的复用缓存率（原有上下文估算） · 底色 85% 黄、60% 红，低于 60% 闪烁；无法比较时灰色 · ${props.curve ? "蓝色平滑折线表示服务器命中率，折线向右以半透明蓝色填充，不透明蓝线勾边" : "蓝条表示服务器命中率，从右向左延伸，0% 为点，100% 仍露出左端底色"} · 所有会话及子会话 · 上旧下新 · 不受“只看本会话”筛选影响${selected() ? `\n${selected()!.providerID} / ${selected()!.modelID}` : "\n尚未选择模型"}${failed() ? "\n历史读取失败，点击刷新重试" : ""}`
   return <>
-    <div class="rm-cache-rail" ref={rail!} role="list" aria-label={description()}>
+    <div class="rm-cache-rail" classList={{ "rm-cache-rail-curve": props.curve }} ref={rail!} role="list" aria-label={description()}>
       <For each={[...visible().keys()]}>{(id) => <Show when={visible().get(id)}>{(entry) =>
         <span class="rm-cache-stroke" classList={{ "rm-cache-low": reusedRate(entry().metric.cacheComparison) !== undefined && reusedRate(entry().metric.cacheComparison)! < 0.6 }} role="listitem" tabIndex={0}
           data-rm-session={entry().sessionID} data-rm-message={entry().metric.id}
@@ -334,6 +352,10 @@ function CacheHistory(props: { session: MountedSession; refresh: number }) {
           <span class="rm-cache-server" aria-hidden="true" />
         </span>
       }</Show>}</For>
+      <Show when={curve()}>{(path) => <svg class="rm-cache-curve" aria-hidden="true" viewBox={`0 0 56 ${path().height}`} style={{ height: `${path().height}px` }} preserveAspectRatio="none">
+        <path class="rm-cache-curve-area" d={path().area} />
+        <path class="rm-cache-curve-edge" d={path().line} vector-effect="non-scaling-stroke" />
+      </svg>}</Show>
     </div>
     <Show when={preview()}>{(value) => <Portal mount={document.body}>
       <div class="rm-cache-preview" id={tooltipID} role="tooltip" ref={previewElement}

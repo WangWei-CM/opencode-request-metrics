@@ -32,6 +32,7 @@ export default Plugin.define({
     const settings = (session: MountedSession) => ({
       hundredths: ctx.stores.billing(session).value?.hundredths ?? defaultMultiplier,
       toolsExpanded: true,
+      cacheHitCurve: false,
       cacheGuardUnrestricted: false,
       ...storedSettings(session.server.data.session.get(session.id)?.metadata),
       ...pending()[session.key],
@@ -214,7 +215,7 @@ export default Plugin.define({
       return <span class="rm-session-anchor" ref={anchor!}>
         <Show when={left()}>{(target) => <Portal mount={target()}><Multiplier session={props.session} /><button class="rm-tools-toggle" type="button" title="仅展开或折叠“使用 X 个工具”分组；文件修改与执行详情可单独展开。" aria-expanded={settings(props.session).toolsExpanded} onClick={() => void savePreferences(props.session, { toolsExpanded: !settings(props.session).toolsExpanded })}>{settings(props.session).toolsExpanded ? "折叠工具组" : "展开工具组"}</button></Portal>}</Show>
         <Annotations anchor={anchor!} active={props.active} values={list()} multiplier={multiplier(props.session)} toolsExpanded={settings(props.session).toolsExpanded} />
-        <CacheRail session={props.session} anchor={anchor!} active={props.active} refresh={railRefresh()} />
+        <CacheRail session={props.session} anchor={anchor!} active={props.active} refresh={railRefresh()} curve={settings(props.session).cacheHitCurve} />
       </span>
     }
 
@@ -447,6 +448,8 @@ export default Plugin.define({
         <header class="rm-heading"><div><strong>请求统计</strong><span>已加载 {list().length} 次</span></div><div class="rm-heading-actions"><Multiplier session={props.session} /><button class="rm-refresh" type="button" disabled={loading()} onClick={() => { setRefresh((value) => value + 1); setRailRefresh((value) => value + 1) }}>{loading() ? "加载中…" : "刷新"}</button></div></header>
         <div class="rm-scroll">
           <GuardControl session={props.session} refresh={refresh()} />
+          <div class="rm-appearance" role="group" aria-label="外观选项"><span>外观</span><label title="将右侧服务器命中率连成平滑折线，向右以半透明蓝色填充；按当前会话保存。"><input type="checkbox" checked={settings(props.session).cacheHitCurve} onChange={(event) => void savePreferences(props.session, { cacheHitCurve: event.currentTarget.checked })} />服务器命中率平滑折线</label>
+            <Show when={saveErrors()[props.session.key]}><span class="rm-feed-error" role="alert">外观设置保存失败，请重新勾选重试。</span></Show></div>
           <div class="rm-list-controls"><label><input type="checkbox" checked={onlyCurrent()} onChange={(event) => setOnlyCurrent(event.currentTarget.checked)} />只看本会话</label></div>
           <Show when={feedError()}><p class="rm-feed-error" role="status">历史请求读取失败，点击刷新重试。</p></Show>
           <div class="rm-list-heading" aria-hidden="true"><span>模型 / 会话</span><span>费用 / 渠道</span><span>首字 / 速度</span><span>耗时 / 缓存</span></div>
@@ -478,6 +481,8 @@ export default Plugin.define({
       .rm-cache-rail-mount{position:absolute;right:12px;width:44px;z-index:6;pointer-events:none;overflow:hidden}.rm-cache-rail-mount[hidden]{display:none}.rm-cache-rail-mount>div{height:100%}.rm-cache-rail{display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:9px;height:100%;width:100%;min-height:0;overflow:hidden;box-sizing:border-box;contain:layout style}.rm-cache-stroke{position:relative;display:block;flex:0 0 3px;width:100%;border-radius:2px;cursor:help;pointer-events:auto}.rm-cache-base,.rm-cache-server{position:absolute;top:0;bottom:0;border-radius:inherit;pointer-events:none}.rm-cache-base{inset:0;background:var(--rm-cache-color)}.rm-cache-server{right:0;width:clamp(3px,var(--rm-server-hit),calc(100% - 4px));background:#168bff}.rm-cache-rail:empty::after{content:"";display:block;width:100%;height:3px;background:var(--rm-muted);opacity:.25;border-radius:2px}
       .rm-cache-stroke.rm-cache-low>.rm-cache-base{background-color:var(--rm-bad);animation:rm-cache-alert 1s linear infinite}@keyframes rm-cache-alert{from{opacity:1}to{opacity:0}}
       .rm-cache-stroke:focus-visible{outline:2px solid var(--rm-muted);outline-offset:3px}
+      .rm-cache-rail-mount.rm-cache-curve-mode{right:0;width:56px}.rm-cache-rail-curve{position:relative;width:44px;overflow:visible}.rm-cache-rail-curve .rm-cache-server{display:none}.rm-cache-curve{position:absolute;bottom:0;right:-12px;width:56px;z-index:1;pointer-events:none;overflow:visible}.rm-cache-curve-area{fill:#168bff;fill-opacity:.18}.rm-cache-curve-edge{fill:none;stroke:#168bff;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+      .rm-appearance{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;padding:8px 0;border-bottom:1px solid color-mix(in srgb,currentColor 10%,transparent);font-size:11px;flex-shrink:0}.rm-appearance>span:first-child{color:var(--rm-muted)}.rm-appearance label{display:flex;align-items:center;gap:5px;cursor:pointer}.rm-appearance input{accent-color:#168bff;margin:0}
       .rm-cache-preview .rm-server-hit-label{display:block;font-size:9px;line-height:1.2}
       .rm-cache-preview{position:fixed;z-index:10000;pointer-events:none;padding:12px;box-sizing:border-box;max-height:calc(100vh - 24px);overflow:hidden;border-radius:6px;background:light-dark(#fff,#171717);color:var(--text-strong,light-dark(#222,#eee));box-shadow:0 4px 20px #0003;font-family:inherit;font-size:12px;font-variant-numeric:tabular-nums}.rm-cache-preview .rm-request{height:68px;padding:0;border:0;grid-template-columns:minmax(0,1fr) minmax(0,88px) minmax(0,64px) minmax(0,64px)}.rm-cache-preview .rm-request:hover{background:transparent}.rm-cache-comparison{margin-top:4px;padding-top:8px;border-top:1px solid color-mix(in srgb,currentColor 12%,transparent);line-height:1.5;overflow-wrap:anywhere}.rm-cache-summary{display:flex;flex-wrap:wrap;gap:4px 12px}.rm-cache-comparison p{margin:4px 0 0;font-size:10px;color:var(--rm-muted);white-space:pre-line}
       .rm-guard{padding:10px 0;border-bottom:1px solid color-mix(in srgb,currentColor 10%,transparent);line-height:1.65}.rm-guard label,.rm-list-controls label{display:flex;align-items:center;gap:5px;cursor:pointer;white-space:nowrap}.rm-guard input,.rm-list-controls input{accent-color:var(--rm-good);margin:0}.rm-guard p{margin:5px 0;color:var(--rm-muted);font-size:11px}.rm-guard-status{margin-top:6px;font-size:11px;color:var(--rm-good)}.rm-guard [role=alert],.rm-feed-error{color:var(--rm-bad);font-size:11px}.rm-guard-options{display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px;font-size:11px}
