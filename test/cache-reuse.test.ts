@@ -1,9 +1,10 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { compareCache, cacheComparisonDetail, cacheComparisonReason, type CacheSample } from "../src/cache-reuse.ts"
+import { compareCache, cacheComparisonDetail, cacheComparisonReason, promptTokenFeatures, type CacheComparison, type CacheSample } from "../src/cache-reuse.ts"
 import { snapshotPrompt } from "../src/prompt-snapshot.ts"
 import { guardResult, initialGuard } from "../src/guard-policy.ts"
 import { ModelGuard } from "../src/model-guard.ts"
+import { estimateTokens, observeTokens, tokenFeatures, type TokenCalibration } from "../src/token-estimator.ts"
 
 const prompt = (messages: unknown[], patch: Record<string, unknown> = {}) => snapshotPrompt({
   model: { providerID: "provider", id: "model" }, system: [{ type: "text", text: "system" }],
@@ -14,6 +15,20 @@ const previous: CacheSample = { messageID: "previous", providerID: "provider", m
 const current: CacheSample = { ...previous, messageID: "current", input: 200_000, cacheRead: 98_000,
   prompt: prompt([{ role: "user", content: "question" }, { role: "assistant", content: "tool call" }, { role: "tool", content: "x".repeat(100_000) }]) }
 const tokens = { input: 102_000, output: 100, reasoning: 0, cache: { read: 98_000, write: 0 } }
+
+function partialPrefix(count = 9) {
+  const history = [{ role: "user", content: "shared question" }]
+  const before = { ...previous, prompt: prompt([...history, { role: "assistant", content: "previous detailed answer ".repeat(80) }]) }
+  const after = { ...current, prompt: prompt([...history, { role: "assistant", content: "compacted summary" }]) }
+  let calibration: TokenCalibration | undefined
+  // Large Latin-only observations validate predictions without identifying the
+  // small shared prefix's other text and structural features.
+  for (let i = 0; i < count; i++) {
+    const text = "tokenizerVariable".repeat(1_000 + i * 100)
+    calibration = observeTokens(calibration, tokenFeatures(text), text.length / 4)
+  }
+  return { before, after, features: promptTokenFeatures(before.prompt, history.length)!, calibration: calibration! }
+}
 
 test("100k new input can dilute raw hits to 49% while retaining 98% of the previous prompt", () => {
   const comparison = compareCache(current, previous)
@@ -112,10 +127,75 @@ test("equal-size replacements and delete-then-add growth cannot masquerade as ap
   assert.equal(compareCache({ ...current, prompt: prompt([{ role: "tool", content: "bigger replacement" }]) }, previous).status, "context-changed")
 })
 
-test("zero, missing and invalid input cannot become a zero-percent cache failure", () => {
-  assert.equal(compareCache({ ...current, input: undefined }, previous).status, "unknown")
-  assert.equal(compareCache(current, { ...previous, input: 0 }).status, "unknown")
-  for (const cacheRead of [-1, NaN, Infinity, 200_001]) assert.equal(compareCache({ ...current, cacheRead }, previous).status, "unknown")
+test("unavailable comparisons identify invalid usage and each missing prompt snapshot", () => {
+  const invalid = [undefined, -1, NaN, Infinity, 1.5, Number.MAX_SAFE_INTEGER + 1]
+  const cases: { current: CacheSample; previous: CacheSample; reason: CacheComparison["unavailableReason"]; detail: RegExp }[] = [
+    ...invalid.map((input) => ({ current: { ...current, input }, previous, reason: "current-input" as const, detail: /本次总输入缺失或无效/ })),
+    ...invalid.map((cacheRead) => ({ current: { ...current, cacheRead }, previous, reason: "current-cache" as const, detail: /本次缓存读取量缺失或无效/ })),
+    ...[0, ...invalid].map((input) => ({ current, previous: { ...previous, input }, reason: "previous-input" as const, detail: /上次总输入缺失、无效或为 0/ })),
+    { current: { ...current, cacheRead: 200_001 }, previous, reason: "cache-exceeds-input", detail: /本次缓存读取量超过总输入/ },
+    { current: { ...current, prompt: undefined }, previous, reason: "current-prompt", detail: /缺少本次请求快照/ },
+    { current, previous: { ...previous, prompt: undefined }, reason: "previous-prompt", detail: /缺少上次请求快照/ },
+    { current: { ...current, prompt: undefined }, previous: { ...previous, prompt: undefined }, reason: "both-prompts", detail: /本次与上次请求快照均缺失/ },
+  ]
+  for (const row of cases) {
+    const comparison = compareCache(row.current, row.previous)
+    assert.equal(comparison.status, "unknown", row.reason)
+    assert.equal(comparison.unavailableReason, row.reason)
+    assert.equal(comparison.reusedRate, undefined)
+    assert.equal(comparison.lostInput, undefined)
+    assert.match(cacheComparisonReason(comparison), row.detail)
+    assert.match(cacheComparisonDetail(comparison), row.detail)
+  }
+})
+
+test("validated prefixes use point estimates despite broad intervals and uncertain feature coverage", () => {
+  const { before, after, features, calibration } = partialPrefix()
+  const estimate = estimateTokens(features, calibration)
+  assert.equal(estimate.validationSamples, 8)
+  assert.equal(estimate.calibrated, false)
+  assert.ok(estimate.relativeError > 0.5)
+  assert.ok(estimate.tokens > 0)
+  const baseline = { ...before, input: estimate.tokens * 2 }
+  assert.ok(estimate.upper > baseline.input, "the interval exceeds even the larger actual input")
+  for (const [input, cacheRead] of [
+    [estimate.tokens, Math.floor(estimate.tokens * 0.75)],
+    [estimate.tokens * 2, estimate.tokens + 1],
+  ]) {
+    const comparison = compareCache({ ...after, input, cacheRead }, baseline, calibration)
+    assert.equal(comparison.status, "estimated")
+    assert.equal(comparison.basis, "retained-prefix")
+    assert.equal(comparison.retainedMessages, 1)
+    assert.equal(comparison.validationSamples, 8)
+    assert.equal(comparison.estimateReason, undefined)
+    assert.equal(comparison.retainedInput, estimate.tokens)
+    assert.equal(comparison.lostInput, Math.max(0, estimate.tokens - cacheRead))
+    assert.equal(comparison.reusedRate, Math.min(1, cacheRead / estimate.tokens))
+    assert.ok(comparison.reuseLower! < 0.6 && comparison.reuseUpper! > 0.85,
+      "crossing both reuse thresholds must not suppress the point estimate")
+  }
+})
+
+test("partial prefixes still require eight prior validations and a point estimate within both actual inputs", () => {
+  const { before, after, features, calibration } = partialPrefix(8)
+  const uncalibrated = compareCache(after, before, calibration)
+  assert.equal(uncalibrated.status, "context-changed")
+  assert.equal(uncalibrated.validationSamples, 7)
+  assert.equal(uncalibrated.estimateReason, "uncalibrated")
+  assert.equal(uncalibrated.reusedRate, undefined)
+  assert.equal(uncalibrated.lostInput, undefined)
+  const text = "tokenizerVariable".repeat(1_800)
+  const validated = observeTokens(calibration, tokenFeatures(text), text.length / 4)
+  const estimate = estimateTokens(features, validated)
+  for (const [currentInput, previousInput] of [[estimate.tokens - 1, before.input!], [after.input!, estimate.tokens - 1]]) {
+    const comparison = compareCache({ ...after, input: currentInput, cacheRead: 0 }, { ...before, input: previousInput }, validated)
+    assert.equal(comparison.status, currentInput < previousInput ? "input-shrank" : "context-changed")
+    assert.equal(comparison.validationSamples, 8)
+    assert.equal(comparison.estimateReason, "inconsistent")
+    assert.equal(comparison.retainedInput, estimate.tokens)
+    assert.equal(comparison.reusedRate, undefined)
+    assert.equal(comparison.lostInput, undefined)
+  }
 })
 
 test("compression reports the retained static prefix without inventing its token count", () => {

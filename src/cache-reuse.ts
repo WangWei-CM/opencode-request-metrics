@@ -19,7 +19,8 @@ export interface CacheComparison {
   estimateSamples?: number
   validationSamples?: number
   estimateError?: number
-  estimateReason?: "features-missing" | "uncalibrated" | "uncertain" | "opaque" | "no-prefix" | "format-changed"
+  estimateReason?: "features-missing" | "uncalibrated" | "uncertain" | "inconsistent" | "opaque" | "no-prefix" | "format-changed"
+  unavailableReason?: "current-input" | "current-cache" | "cache-exceeds-input" | "previous-input" | "current-prompt" | "previous-prompt" | "both-prompts"
 }
 
 export interface PromptSnapshot {
@@ -51,15 +52,15 @@ export function promptTokenFeatures(prompt: PromptSnapshot, count = prompt.messa
     || part.some((value) => !Number.isFinite(value) || value < 0))) return undefined
   return addFeatures(...parts)
 }
-const band = (rate: number) => rate >= 0.85 ? 2 : rate >= 0.6 ? 1 : 0
-
 /** Appended outputs and tools are new input; no output tokens are added a second time. */
 export function compareCache(current: CacheSample, previous?: CacheSample, calibration?: TokenCalibration): CacheComparison {
   if (!previous) return { status: "first" }
   const baseline = { previousMessageID: previous.messageID, ...(valid(previous.input) ? { previousInput: previous.input } : {}) }
   if (current.providerID !== previous.providerID || current.modelID !== previous.modelID) return { ...baseline, status: "model-changed" }
-  if (!valid(current.input) || !valid(current.cacheRead) || current.cacheRead > current.input
-    || !valid(previous.input) || previous.input <= 0) return { ...baseline, status: "unknown" }
+  if (!valid(current.input)) return { ...baseline, status: "unknown", unavailableReason: "current-input" }
+  if (!valid(current.cacheRead)) return { ...baseline, status: "unknown", unavailableReason: "current-cache" }
+  if (current.cacheRead > current.input) return { ...baseline, status: "unknown", unavailableReason: "cache-exceeds-input" }
+  if (!valid(previous.input) || previous.input <= 0) return { ...baseline, status: "unknown", unavailableReason: "previous-input" }
   const retained = current.prompt && previous.prompt ? {
     globalInputsUnchanged: current.prompt.signature === previous.prompt.signature,
     retainedMessages: (() => {
@@ -68,7 +69,8 @@ export function compareCache(current: CacheSample, previous?: CacheSample, calib
       return count
     })(),
   } : {}
-  if (!current.prompt || !previous.prompt) return { ...baseline, status: "unknown" }
+  if (!current.prompt || !previous.prompt) return { ...baseline, status: "unknown",
+    unavailableReason: !current.prompt && !previous.prompt ? "both-prompts" : !current.prompt ? "current-prompt" : "previous-prompt" }
   if (current.prompt.profile !== previous.prompt.profile) return { ...baseline, ...retained, status: "context-changed", estimateReason: "format-changed" }
   const full = retained.globalInputsUnchanged && retained.retainedMessages === previous.prompt.messages.length
   if (full) {
@@ -90,25 +92,42 @@ export function compareCache(current: CacheSample, previous?: CacheSample, calib
   const result: CacheComparison = { ...unresolved, basis: "retained-prefix", retainedInput: estimate.tokens,
     retainedLower: estimate.lower, retainedUpper: estimate.upper, reuseLower, reuseUpper,
     estimateSamples: estimate.samples, validationSamples: estimate.validationSamples, estimateError: estimate.relativeError }
-  if (!estimate.calibrated) return { ...result, estimateReason: "uncalibrated" }
-  if (estimate.upper > Math.min(previous.input, current.input) || estimate.lower <= 0 || band(reuseLower) !== band(reuseUpper)) return { ...result, estimateReason: "uncertain" }
+  // Prior validation is still required; interval width and feature uncertainty
+  // describe the estimate but never suppress its point value or threshold band.
+  if (estimate.validationSamples < 8) return { ...result, estimateReason: "uncalibrated" }
+  if (estimate.tokens <= 0 || estimate.tokens > Math.min(previous.input, current.input)) return { ...result, estimateReason: "inconsistent" }
   return { ...result, status: "estimated", lostInput: Math.max(0, estimate.tokens - current.cacheRead),
     reusedRate: Math.min(1, current.cacheRead / estimate.tokens) }
 }
 
+export function cacheComparisonUnavailableReason(value: CacheComparison): string | undefined {
+  return value.unavailableReason && ({
+    "current-input": "本次总输入缺失或无效",
+    "current-cache": "本次缓存读取量缺失或无效",
+    "cache-exceeds-input": "本次缓存读取量超过总输入",
+    "previous-input": "上次总输入缺失、无效或为 0",
+    "current-prompt": "缺少本次请求快照",
+    "previous-prompt": "缺少上次请求快照",
+    "both-prompts": "本次与上次请求快照均缺失",
+  } as const)[value.unavailableReason]
+}
+
 export function cacheComparisonReason(value: CacheComparison | undefined): string {
   if (!value) return "缺少该次请求的比较记录（旧历史或采集遗漏）"
+  const unavailable = cacheComparisonUnavailableReason(value)
+  if (unavailable) return unavailable
   if (value.basis === "retained-prefix" && value.status === "estimated") return "已识别连续保留前缀，使用多特征拟合估算 token 数"
   if (value.estimateReason) {
     const reason = {
     "features-missing": "保留前缀缺少数字特征（旧版快照），无法估算 token 数",
-    uncalibrated: "已识别保留前缀，但校准样本或前缀覆盖不足",
-    uncertain: "前缀估算范围跨过 60%／85% 阈值，或与实际总用量不一致",
+    uncalibrated: (value.validationSamples ?? 0) < 8 ? "已识别保留前缀，但尚未完成 8 次先预测后验证" : "旧记录受前缀覆盖或估算范围限制，新请求已取消这些限制",
+    uncertain: "旧记录因估算范围跨阈值或超出实际用量而未比较，新请求已取消范围限制",
+    inconsistent: "前缀估算值为 0 或超过本次／上次实际总输入",
     opaque: "保留前缀含无法计量的内容，或数字特征不完整",
     "no-prefix": "没有可计量的连续共同前缀，不能将替换输入算作缓存丢失",
     "format-changed": "接口、输入选项或模型变体发生变化，正在建立新的比较基线",
     }[value.estimateReason]
-    if (value.globalInputsUnchanged) return `${reason}。系统、工具及输入选项摘要相同${value.retainedMessages ? `，还保留了前 ${value.retainedMessages} 条消息` : ""}；保留部分的 token 数未知，无法计算其复用百分比`
+    if (value.globalInputsUnchanged) return `${reason}。系统、工具及输入选项摘要相同${value.retainedMessages ? `，还保留了前 ${value.retainedMessages} 条消息` : ""}；保留部分尚不满足比较条件，无法计算可用的复用百分比`
     return reason
   }
   const reason = {
@@ -117,7 +136,7 @@ export function cacheComparisonReason(value: CacheComparison | undefined): strin
     "model-changed": "提供商或模型发生变化",
     "context-changed": "系统、工具定义或原有输入发生变化（包括压缩、裁剪和历史改写）",
     "input-shrank": "总输入减少，可能发生压缩或裁剪；移除的历史不等于缓存丢失",
-    unknown: "缺少请求快照或有效用量",
+    unknown: "旧比较记录未保存具体缺项，无法区分缺少快照还是用量无效",
   }[value.status]
   if (value.globalInputsUnchanged) return `${reason}。系统、工具及输入选项摘要相同${value.retainedMessages ? `，还保留了前 ${value.retainedMessages} 条消息` : ""}；保留部分的 token 数未知，无法计算其复用百分比`
   return reason

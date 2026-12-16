@@ -75,7 +75,8 @@ const cacheComparison = {
     retainedInput: { type: "number", minimum: 0 }, retainedLower: { type: "number", minimum: 0 }, retainedUpper: { type: "number", minimum: 0 },
     reuseLower: { type: "number", minimum: 0, maximum: 1 }, reuseUpper: { type: "number", minimum: 0, maximum: 1 },
     estimateSamples: { type: "integer", minimum: 0 }, validationSamples: { type: "integer", minimum: 0 }, estimateError: { type: "number", minimum: 0 },
-    estimateReason: { type: "string", enum: ["features-missing", "uncalibrated", "uncertain", "opaque", "no-prefix", "format-changed"] },
+    estimateReason: { type: "string", enum: ["features-missing", "uncalibrated", "uncertain", "inconsistent", "opaque", "no-prefix", "format-changed"] },
+    unavailableReason: { type: "string", enum: ["current-input", "current-cache", "cache-exceeds-input", "previous-input", "current-prompt", "previous-prompt", "both-prompts"] },
   }, required: ["status"], additionalProperties: false,
 } as const
 

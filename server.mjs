@@ -181,7 +181,8 @@ var cacheComparison = {
     estimateSamples: { type: "integer", minimum: 0 },
     validationSamples: { type: "integer", minimum: 0 },
     estimateError: { type: "number", minimum: 0 },
-    estimateReason: { type: "string", enum: ["features-missing", "uncalibrated", "uncertain", "opaque", "no-prefix", "format-changed"] }
+    estimateReason: { type: "string", enum: ["features-missing", "uncalibrated", "uncertain", "inconsistent", "opaque", "no-prefix", "format-changed"] },
+    unavailableReason: { type: "string", enum: ["current-input", "current-cache", "cache-exceeds-input", "previous-input", "current-prompt", "previous-prompt", "both-prompts"] }
   },
   required: ["status"],
   additionalProperties: false
@@ -548,12 +549,14 @@ function promptTokenFeatures(prompt, count = prompt.messages.length) {
   if (parts.some((part) => !Array.isArray(part) || part.length !== featureNames.length || part.some((value) => !Number.isFinite(value) || value < 0))) return void 0;
   return addFeatures(...parts);
 }
-var band = (rate) => rate >= 0.85 ? 2 : rate >= 0.6 ? 1 : 0;
 function compareCache(current, previous, calibration2) {
   if (!previous) return { status: "first" };
   const baseline = { previousMessageID: previous.messageID, ...valid(previous.input) ? { previousInput: previous.input } : {} };
   if (current.providerID !== previous.providerID || current.modelID !== previous.modelID) return { ...baseline, status: "model-changed" };
-  if (!valid(current.input) || !valid(current.cacheRead) || current.cacheRead > current.input || !valid(previous.input) || previous.input <= 0) return { ...baseline, status: "unknown" };
+  if (!valid(current.input)) return { ...baseline, status: "unknown", unavailableReason: "current-input" };
+  if (!valid(current.cacheRead)) return { ...baseline, status: "unknown", unavailableReason: "current-cache" };
+  if (current.cacheRead > current.input) return { ...baseline, status: "unknown", unavailableReason: "cache-exceeds-input" };
+  if (!valid(previous.input) || previous.input <= 0) return { ...baseline, status: "unknown", unavailableReason: "previous-input" };
   const retained = current.prompt && previous.prompt ? {
     globalInputsUnchanged: current.prompt.signature === previous.prompt.signature,
     retainedMessages: (() => {
@@ -562,7 +565,11 @@ function compareCache(current, previous, calibration2) {
       return count;
     })()
   } : {};
-  if (!current.prompt || !previous.prompt) return { ...baseline, status: "unknown" };
+  if (!current.prompt || !previous.prompt) return {
+    ...baseline,
+    status: "unknown",
+    unavailableReason: !current.prompt && !previous.prompt ? "both-prompts" : !current.prompt ? "current-prompt" : "previous-prompt"
+  };
   if (current.prompt.profile !== previous.prompt.profile) return { ...baseline, ...retained, status: "context-changed", estimateReason: "format-changed" };
   const full = retained.globalInputsUnchanged && retained.retainedMessages === previous.prompt.messages.length;
   if (full) {
@@ -596,8 +603,8 @@ function compareCache(current, previous, calibration2) {
     validationSamples: estimate.validationSamples,
     estimateError: estimate.relativeError
   };
-  if (!estimate.calibrated) return { ...result, estimateReason: "uncalibrated" };
-  if (estimate.upper > Math.min(previous.input, current.input) || estimate.lower <= 0 || band(reuseLower) !== band(reuseUpper)) return { ...result, estimateReason: "uncertain" };
+  if (estimate.validationSamples < 8) return { ...result, estimateReason: "uncalibrated" };
+  if (estimate.tokens <= 0 || estimate.tokens > Math.min(previous.input, current.input)) return { ...result, estimateReason: "inconsistent" };
   return {
     ...result,
     status: "estimated",

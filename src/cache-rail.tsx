@@ -5,7 +5,7 @@ import { cost, count, decimal, defaultMultiplier, dollars, metric, percent, perf
 import { createRequestFeed, type FeedEntry } from "./request-feed"
 import { CacheGuard, CacheReuse, Channels } from "./rpc"
 import { storedSettings } from "./settings"
-import type { CacheComparison } from "./cache-reuse"
+import { cacheComparisonUnavailableReason, type CacheComparison } from "./cache-reuse"
 
 type Selection = { providerID: string; modelID: string }
 type RailEntry = FeedEntry & { live?: boolean }
@@ -318,18 +318,21 @@ function CacheHistory(props: { session: MountedSession; refresh: number }) {
     void load()
   })
   const visible = createMemo(() => new Map(entries().slice(0, capacity()).reverse().map((entry) => [key(entry), entry])))
-  const description = () => `当前所选提供商与模型的复用缓存率（原有上下文估算） · 85% 黄、60% 红，低于 60% 闪烁；无法比较时灰色且不闪烁 · 所有会话及子会话 · 上旧下新 · 不受“只看本会话”筛选影响${selected() ? `\n${selected()!.providerID} / ${selected()!.modelID}` : "\n尚未选择模型"}${failed() ? "\n历史读取失败，点击刷新重试" : ""}`
+  const description = () => `当前所选提供商与模型的复用缓存率（原有上下文估算） · 底色 85% 黄、60% 红，低于 60% 闪烁；无法比较时灰色 · 蓝条表示服务器命中率，从右向左延伸，0% 为点，100% 仍露出左端底色 · 所有会话及子会话 · 上旧下新 · 不受“只看本会话”筛选影响${selected() ? `\n${selected()!.providerID} / ${selected()!.modelID}` : "\n尚未选择模型"}${failed() ? "\n历史读取失败，点击刷新重试" : ""}`
   return <>
     <div class="rm-cache-rail" ref={rail!} role="list" aria-label={description()}>
       <For each={[...visible().keys()]}>{(id) => <Show when={visible().get(id)}>{(entry) =>
         <span class="rm-cache-stroke" classList={{ "rm-cache-low": reusedRate(entry().metric.cacheComparison) !== undefined && reusedRate(entry().metric.cacheComparison)! < 0.6 }} role="listitem" tabIndex={0}
           data-rm-session={entry().sessionID} data-rm-message={entry().metric.id}
-          aria-label={`${entry().metric.model} · ${new Date(entry().metric.created).toLocaleString()} · 复用缓存率 ${percent(reusedRate(entry().metric.cacheComparison))}`}
+          aria-label={`${entry().metric.model} · ${new Date(entry().metric.created).toLocaleString()} · 复用缓存率 ${percent(reusedRate(entry().metric.cacheComparison))} · 服务器命中率 ${percent(entry().metric.hitRate)}`}
           aria-describedby={preview() && key(preview()!.entry) === id ? tooltipID : undefined}
           onMouseEnter={(event) => openPreview(entry(), event.currentTarget)} onMouseLeave={closePreview}
           onFocus={(event) => openPreview(entry(), event.currentTarget)} onBlur={closePreview}
           onKeyDown={(event) => { if (event.key === "Escape") closePreview() }}
-          style={{ "background-color": cacheStrokeColor(reusedRate(entry().metric.cacheComparison)) }} />
+          style={{ "--rm-cache-color": cacheStrokeColor(reusedRate(entry().metric.cacheComparison)), "--rm-server-hit": `${entry().metric.hitRate! * 100}%` }}>
+          <span class="rm-cache-base" aria-hidden="true" />
+          <span class="rm-cache-server" aria-hidden="true" />
+        </span>
       }</Show>}</For>
     </div>
     <Show when={preview()}>{(value) => <Portal mount={document.body}>
@@ -342,10 +345,14 @@ function CacheHistory(props: { session: MountedSession; refresh: number }) {
 }
 
 function unknownReason(value: CacheComparison | undefined): string {
+  if (!value) return "缺少该次比较记录"
+  const unavailable = cacheComparisonUnavailableReason(value)
+  if (unavailable) return unavailable
   if (value?.estimateReason) return ({
     "features-missing": "旧快照缺少特征",
-    uncalibrated: "校准或覆盖不足",
-    uncertain: "估算不确定",
+    uncalibrated: (value.validationSamples ?? 0) < 8 ? "校准验证不足 8 次" : "旧记录受覆盖或范围限制",
+    uncertain: "旧记录受估算范围限制",
+    inconsistent: "前缀估算与总输入不一致",
     opaque: "前缀含不可计量内容",
     "no-prefix": "无可计量共同前缀",
     "format-changed": "接口或输入选项变化",
@@ -355,7 +362,7 @@ function unknownReason(value: CacheComparison | undefined): string {
     "model-changed": "提供商或模型变化",
     "context-changed": "上下文变化",
     "input-shrank": "输入缩短",
-    unknown: "缺少快照或有效用量",
+    unknown: "旧记录未保存具体缺项",
     estimated: "结果不可比较",
   } as const)[value?.status ?? "unknown"]
 }
@@ -396,7 +403,7 @@ function CachePreview(props: { entry: FeedEntry }) {
     <div class="rm-row-performance"><div style={{ color: performanceColor("ttft", value().ttft) }}>{decimal(value().ttft)}<small> s</small></div>
       <div style={{ color: performanceColor("tps", value().tps) }}>{decimal(value().tps)}<small> t/s</small></div></div>
     <div class="rm-row-performance"><div style={{ color: performanceColor("duration", value().duration) }}>{decimal(value().duration)}<small> s</small></div>
-      <div style={{ color: performanceColor("hitRate", value().hitRate) }}>{percent(value().hitRate)}</div></div>
+       <div style={{ color: performanceColor("hitRate", value().hitRate) }}><small class="rm-server-hit-label">服务器命中</small>{percent(value().hitRate)}</div></div>
   </div><div class="rm-cache-comparison">
     <div class="rm-cache-summary"><span style={{ color: cacheStrokeColor(reuse()) }}>复用缓存率 {percent(reuse())}（估算）</span>
       <span>缓存丢失 {count(comparison()?.lostInput)} tokens</span></div>

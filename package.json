@@ -1,6 +1,6 @@
 {
   "name": "request-metrics",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "Per-call token costs, performance metrics and shared low-cache protection for OpenCode Desktop.",
   "license": "MIT",
   "author": "WangWei-CM",
