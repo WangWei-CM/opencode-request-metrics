@@ -1,8 +1,8 @@
-import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, untrack } from "solid-js"
+import { createEffect, createMemo, createSignal, For, mapArray, onCleanup, onMount, Show, untrack } from "solid-js"
 import { Portal } from "solid-js/web"
 import { Schema } from "effect"
 import { Command, MenuItem, Panel, Plugin, Slot, Store, Style, type MountedSession } from "@opencode/plugin/gui"
-import { billingDetail, cost, count, decimal, defaultMultiplier, dollars, percent, performanceColor, requests, stepMultiplier, type RequestMetric } from "./metrics"
+import { billingDetail, cost, count, decimal, defaultMultiplier, dollars, metric, percent, performanceColor, requests, stepMultiplier, type RequestMetric } from "./metrics"
 import { Annotations } from "./annotations"
 import { CacheGuard, CacheReuse, Channels, Preferences } from "./rpc"
 import { createRequestFeed } from "./request-feed"
@@ -22,10 +22,6 @@ export default Plugin.define({
   setup(ctx) {
     const panelKey = `${ctx.id}:requests`
     const open = (session: MountedSession) => ctx.layout.open(panelKey, session)
-    const values = (session: MountedSession) => requests(
-      session.server.data.session.message.list(session.id),
-      session.server.data.session.get(session.id)?.revert?.messageID,
-    )
     const [pending, setPending] = createSignal<Record<string, Partial<SessionSettings>>>({})
     const [railRefresh, setRailRefresh] = createSignal(0)
     const [saveErrors, setSaveErrors] = createSignal<Record<string, boolean>>({})
@@ -57,10 +53,11 @@ export default Plugin.define({
         .catch(() => { setSaveErrors((old) => ({ ...old, [key]: true })); migrated.delete(key) })
     }
 
-    function useComparisons(session: () => MountedSession, values: () => readonly RequestMetric[]) {
+    function useComparisons(session: () => MountedSession, values: () => readonly RequestMetric[], active = () => true) {
       const signature = createMemo(() => JSON.stringify(values().map(({ id, state, input, cacheComparison }) => ({ id, state, input, cacheComparison }))))
       const [saved, setSaved] = createSignal<{ key: string; values: Record<string, CacheComparison> }>({ key: "", values: {} })
       createEffect(() => {
+        if (!active()) return
         const current = session()
         const metrics = JSON.parse(signature()) as Pick<RequestMetric, "id" | "cacheComparison">[]
         const previous = untrack(saved)
@@ -86,6 +83,7 @@ export default Plugin.define({
         onCleanup(() => controller.abort())
       })
       createEffect(() => {
+        if (!active()) return
         const current = session()
         const stop = current.server.client.rpc(CacheReuse).events.on("updated", (event) => {
           const data = event.data as { sessionID: string; messageID: string; comparison: CacheComparison }
@@ -97,9 +95,20 @@ export default Plugin.define({
       return createMemo(() => saved().key === session().key ? saved().values : {})
     }
 
-    function useValues(session: () => MountedSession) {
-      const raw = createMemo(() => values(session()))
-      const comparisons = useComparisons(session, raw)
+    function useValues(session: () => MountedSession, active: () => boolean) {
+      // Each message owns its reactive metric. Streaming one reply must not
+      // re-read the content and tool metadata of every completed request.
+      const metrics = mapArray(() => {
+        if (!active()) return []
+        const current = session()
+        const messages = current.server.data.session.message.list(current.id)
+        const revertID = current.server.data.session.get(current.id)?.revert?.messageID
+        const boundary = revertID ? messages.findIndex((message) => message.id === revertID) : -1
+        return (boundary >= 0 ? messages.slice(0, boundary) : messages).filter((message) => message.type === "assistant")
+      }, (message) => createMemo(() => metric(message)))
+      const raw = createMemo(() => metrics().map((value) => value())
+        .sort((a, b) => b.created - a.created || b.id.localeCompare(a.id)))
+      const comparisons = useComparisons(session, raw, active)
       const ids = createMemo(() => JSON.stringify([...new Set(raw().flatMap((value) => value.responseID ? [value.responseID] : []))]))
       const lookups = createMemo(() => JSON.stringify(raw().flatMap((value) => value.responseID && value.input !== undefined
         && value.output !== undefined && value.reasoning !== undefined && value.cacheRead !== undefined
@@ -108,6 +117,7 @@ export default Plugin.define({
       const [live, setLive] = createSignal<Record<string, string>>({})
       const [stored, setStored] = createSignal<{ key: string; channels: Record<string, string> }>()
       createEffect(() => {
+        if (!active()) return
         const current = session()
         const responseIDs = JSON.parse(ids()) as string[]
         const requests = JSON.parse(lookups()) as LogRequest[]
@@ -135,6 +145,7 @@ export default Plugin.define({
         void load()
       })
       createEffect(() => {
+        if (!active()) return
         const current = session()
         const client = current.server.client
         const key = current.key
@@ -172,7 +183,7 @@ export default Plugin.define({
     function SessionMetrics(props: { session: MountedSession; active: boolean }) {
       let anchor!: HTMLSpanElement
       const [left, setLeft] = createSignal<HTMLElement>()
-      const list = useValues(() => props.session)
+      const list = useValues(() => props.session, () => props.active)
       createEffect(() => {
         const session = props.session
         const info = session.server.data.session.get(session.id)
@@ -354,8 +365,9 @@ export default Plugin.define({
       const [scrollTop, setScrollTop] = createSignal(0)
       const [viewport, setViewport] = createSignal(600)
       const [channels, setChannels] = createSignal<Record<string, string>>({})
-      const readerSession = createMemo(() => props.session, undefined, { equals: (a, b) => a.key === b.key })
-      const reader = createMemo(() => createRequestFeed(readerSession()))
+      const readerSession = createMemo(() => ({ session: props.session, onlyCurrent: onlyCurrent() }), undefined,
+        { equals: (a, b) => a.session.key === b.session.key && a.onlyCurrent === b.onlyCurrent })
+      const reader = createMemo(() => createRequestFeed(readerSession().session))
       createEffect(() => {
         const active = reader()
         onCleanup(() => active.dispose())
@@ -401,8 +413,9 @@ export default Plugin.define({
         const stopComparisons = session.server.client.rpc(CacheReuse).events.on("updated", (event) => {
           const data = event.data as { sessionID: string; messageID: string; comparison: CacheComparison }
           if (session.key !== props.session.key) return
-          setFeed((old) => old.map((entry) => entry.sessionID === data.sessionID && entry.metric.id === data.messageID
-            ? { ...entry, metric: { ...entry.metric, cacheComparison: data.comparison } } : entry))
+          setFeed((old) => old.some((entry) => entry.sessionID === data.sessionID && entry.metric.id === data.messageID)
+            ? old.map((entry) => entry.sessionID === data.sessionID && entry.metric.id === data.messageID
+              ? { ...entry, metric: { ...entry.metric, cacheComparison: data.comparison } } : entry) : old)
         })
         onCleanup(() => { stopChannels(); stopComparisons() })
       })
@@ -430,6 +443,7 @@ export default Plugin.define({
       const windowStart = createMemo(() => Math.max(0, Math.floor(scrollTop() / rowHeight) - 4))
       const windowEnd = createMemo(() => Math.min(list().length, Math.ceil((scrollTop() + viewport()) / rowHeight) + 4))
       const visible = createMemo(() => list().slice(windowStart(), windowEnd()))
+      const visibleByID = createMemo(() => new Map(visible().map((entry) => [`${entry.sessionID}:${entry.metric.id}`, entry])))
       const measure = () => {
         if (!scroller) return
         setScrollTop(scroller.scrollTop); setViewport(scroller.clientHeight)
@@ -454,7 +468,7 @@ export default Plugin.define({
           <div class="rm-list-heading" aria-hidden="true"><span>模型 / 会话</span><span>费用 / 渠道</span><span>首字 / 速度</span><span>耗时 / 缓存</span></div>
           <div class="rm-requests" role="table" aria-label="模型调用列表" aria-rowcount={list().length} ref={scroller!} onScroll={schedule}>
             <div aria-hidden="true" style={{ height: `${windowStart() * rowHeight}px` }} />
-            <For each={visible()}>{(entry) => <Row entry={entry} other={entry.sessionID !== props.session.id} />}</For>
+            <For each={[...visibleByID().keys()]}>{(id) => <Show when={visibleByID().get(id)}>{(entry) => <Row entry={entry()} other={entry().sessionID !== props.session.id} />}</Show>}</For>
             <div aria-hidden="true" style={{ height: `${Math.max(0, list().length - windowEnd()) * rowHeight}px` }} />
             <Show when={!list().length}><p class="rm-empty">{loading() ? "加载中…" : "暂无请求"}</p></Show>
             <Show when={next()}><button class="rm-load-more" type="button" disabled={loading()} onClick={loadMore}>{loading() ? "加载中…" : "加载更多"}</button></Show>
@@ -468,7 +482,7 @@ export default Plugin.define({
       .rm-panel{display:flex;flex-direction:column;height:100%;min-width:0;color:inherit;font-size:12px;font-variant-numeric:tabular-nums}
       .rm-session-anchor{display:none}.rm-header-left-mount{display:flex;align-items:center;flex:0 0 auto;margin-inline-end:10px;-webkit-app-region:no-drag}
       .rm-gutter-layer{position:absolute;inset:0;z-index:5;pointer-events:none;overflow:hidden;contain:layout style}
-      .rm-gutter-annotation{position:absolute;pointer-events:auto;font-variant-numeric:tabular-nums;overflow:visible}.rm-gutter-annotation[hidden]{display:none}
+      .rm-gutter-annotation{position:absolute;top:0;pointer-events:auto;font-variant-numeric:tabular-nums;overflow:visible}.rm-gutter-annotation[hidden]{display:none}
       .rm-chat-spacer{display:block;height:0;min-height:0;margin:0;padding:0;border:0;flex:none;pointer-events:none}
       .rm-gutter-badge{padding:1px 0 1px 9px;border-left:2px solid color-mix(in srgb,currentColor 15%,transparent);font-size:10px;line-height:1.5;color:inherit}
       .rm-gutter-badge+.rm-gutter-badge{margin-top:10px}

@@ -47,7 +47,7 @@ export function CacheRail(props: { session: MountedSession; anchor: HTMLElement;
     frame = 0
     if (host) { host.hidden = !props.active; host.classList.toggle("rm-cache-curve-mode", props.curve) }
     if (!props.active) return
-    let ancestor = props.anchor.parentElement
+    let ancestor = root?.isConnected && root.contains(props.anchor) ? root : props.anchor.parentElement
     while (ancestor && !ancestor.querySelector('[data-slot="session-timeline-scroll"]')) ancestor = ancestor.parentElement
     if (!ancestor) return
     if (root !== ancestor || !host?.isConnected) {
@@ -80,12 +80,18 @@ export function CacheRail(props: { session: MountedSession; anchor: HTMLElement;
     const bounds = root.getBoundingClientRect()
     const view = timeline?.getBoundingClientRect()
     const top = Math.max(bounds.top, view?.top ?? bounds.top, header?.getBoundingClientRect().bottom ?? bounds.top) + 8
-    host!.style.top = `${Math.max(0, top - bounds.top)}px`
-    host!.style.height = `${Math.max(0, Math.min(bounds.bottom, view?.bottom ?? bounds.bottom) - top - 4)}px`
+    const offset = `${Math.max(0, top - bounds.top)}px`
+    const height = `${Math.max(0, Math.min(bounds.bottom, view?.bottom ?? bounds.bottom) - top - 4)}px`
+    if (host!.style.top !== offset) host!.style.top = offset
+    if (host!.style.height !== height) host!.style.height = height
   }
-  const schedule = () => { if (!frame) frame = requestAnimationFrame(sync) }
-  onMount(() => {
+  const schedule = () => { if (props.active && !frame) frame = requestAnimationFrame(sync) }
+  createEffect(() => {
+    if (!props.active) return
     observer = new MutationObserver((records) => {
+      // Streaming and virtual rows do not move this fixed rail. Rediscover only
+      // when the structural anchors are missing; ResizeObserver handles geometry.
+      if (host?.isConnected && timeline?.isConnected && header?.isConnected) return
       if (records.some((record) => !(record.target instanceof Element ? record.target : record.target.parentElement)
         ?.closest(".rm-cache-rail-mount, .rm-gutter-layer, .rm-chat-spacer"))) schedule()
     })
@@ -93,13 +99,16 @@ export function CacheRail(props: { session: MountedSession; anchor: HTMLElement;
     resize = new ResizeObserver(schedule)
     window.addEventListener("resize", schedule)
     schedule()
+    onCleanup(() => {
+      observer?.disconnect(); resize?.disconnect(); cancelAnimationFrame(frame)
+      window.removeEventListener("resize", schedule)
+      host?.remove()
+      frame = 0
+      root = undefined; timeline = undefined; header = undefined; host = undefined
+      setMount(undefined)
+    })
   })
   createEffect(() => { void props.active; void props.session; void props.curve; schedule() })
-  onCleanup(() => {
-    observer?.disconnect(); resize?.disconnect(); cancelAnimationFrame(frame)
-    window.removeEventListener("resize", schedule)
-    host?.remove()
-  })
   return <Show when={props.active && mount()}>{(target) => <Portal mount={target()}>
     <CacheHistory session={props.session} refresh={props.refresh ?? 0} curve={props.curve} />
   </Portal>}</Show>
